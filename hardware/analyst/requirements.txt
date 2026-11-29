@@ -1,0 +1,2 @@
+# Controller verification used jsonschema 4.19.2; no new install was needed.
+jsonschema>=4.19.2,<5

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ryu SDN controller (bootstrap, ofctl_rest, trace, DHCP, gateway, DNS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sdn
+ExecStart=/home/sdn/ryu/bin/python /home/sdn/ryu/bin/ryu-manager --ofp-listen-host 10.200.0.70 --ofp-tcp-listen-port 6653 --wsapi-host 10.200.0.70 --wsapi-port 8080 /opt/sdn/controller/bootstrap/bootstrap_controller.py ryu.app.ofctl_rest /opt/sdn/controller/trace/trace_app.py /opt/sdn/controller/dhcp/dhcp_app.py /opt/sdn/controller/gateway/gateway_app.py /opt/sdn/controller/dns/dns_app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+{
+  "name": "Drop OpenFlow to the controller (static validation must reject)",
+  "requested_by": "example (unsafe)",
+  "flows": [
+    {
+      "dpid": 31,
+      "table_id": 0,
+      "priority": 300,
+      "cookie": 4704364076870926339,
+      "match": {
+        "eth_type": 2048,
+        "ip_proto": 6,
+        "ipv4_dst": "10.200.0.70",
+        "tcp_dst": 6653
+      },
+      "actions": []
+    }
+  ],
+  "tests": []
+}

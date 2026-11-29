@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only NSOT feed for the DevOps gate (NetBird 10.9.8.126:8810)
+After=network-online.target netbird.service
+Wants=network-online.target
+
+[Service]
+User=sdn
+Group=sdn
+ExecStart=/usr/bin/python3 /opt/sdn/nsot-feed/nsot_feed.py --host 10.9.8.126 --port 8810 --nsot /etc/sdn/nsot.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

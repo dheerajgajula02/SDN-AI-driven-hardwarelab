@@ -1,0 +1,90 @@
+// SDN hardware lab — B4 DevOps gate (Jenkins folder: sdn-hardware, job: flow-validation)
+//
+// A candidate OpenFlow change (e.g. recommended by the AI analyst) must pass this
+// pipeline before it may be proposed for the physical switches:
+//   1. unit tests of the gate
+//   2. static validation against the physical NSOT (DPIDs, data ports, tables,
+//      AI cookie namespace, management/DHCP/DNS protection)
+//   3. spin up the NSOT topology on the SDN virtual-lab VMs (Mininet + Ryu with
+//      the production bootstrap/ofctl_rest/gateway apps), all b4-prefixed
+//   4. baseline ping tests, install the candidate rule, ping tests again
+// The job never writes to physical devices; a PASS only allows the candidate to
+// go to B2 human approval. Independent of every Advanced Netman job.
+
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    parameters {
+        choice(name: 'EXAMPLE',
+               choices: ['block-host1-icmp-to-gateway', 'bad-drop-all-ovs2', 'reject-management-port'],
+               description: 'Example candidate, used when CANDIDATE_JSON is empty.')
+        text(name: 'CANDIDATE_JSON', defaultValue: '',
+             description: 'Candidate OpenFlow change as JSON (from the AI analyst / B2). Empty = run the chosen example.')
+    }
+
+    environment {
+        GATE_SRC = '/home/dheeraj/sdn-hardware'
+        SDNB4_MININET = credentials('sdnb4-mininet')
+        SDNB4_CTL = credentials('sdnb4-controller')
+    }
+
+    stages {
+        stage('Checkout gate + NSOT') {
+            steps {
+                sh 'rm -rf gate run && cp -a "$GATE_SRC" gate && mkdir run'
+                script {
+                    if (params.CANDIDATE_JSON?.trim()) {
+                        writeFile file: 'run/candidate-input.json', text: params.CANDIDATE_JSON
+                    } else {
+                        sh "cp gate/examples/${params.EXAMPLE}.json run/candidate-input.json"
+                    }
+                }
+                sh 'cat run/candidate-input.json'
+            }
+        }
+        stage('Unit tests') {
+            steps {
+                sh 'cd gate && python3 -m pytest tests -q -p no:cacheprovider --junitxml=../run/unit-junit.xml'
+            }
+        }
+        stage('Validate candidate against NSOT') {
+            steps { sh 'python3 gate/sdn_gate.py validate --work run --candidate run/candidate-input.json' }
+        }
+        stage('Spin up virtual topology') {
+            steps { sh 'python3 gate/sdn_gate.py deploy --work run' }
+        }
+        stage('Install NSOT + controller apps') {
+            steps { sh 'python3 gate/sdn_gate.py nsot --work run' }
+        }
+        stage('Baseline ping tests') {
+            steps { sh 'python3 gate/sdn_gate.py baseline --work run' }
+        }
+        stage('Install candidate rule') {
+            steps { sh 'python3 gate/sdn_gate.py apply --work run' }
+        }
+        stage('Ping tests after change') {
+            steps { sh 'python3 gate/sdn_gate.py verify --work run' }
+        }
+        stage('Ready for B2 approval') {
+            steps {
+                echo 'Virtual validation PASSED. The candidate may now be proposed for hardware with B2 human approval; this job made no hardware change.'
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'python3 gate/sdn_gate.py report --work run || true'
+            sh 'python3 gate/sdn_gate.py destroy --work run || true'
+            junit testResults: 'run/*-junit.xml', allowEmptyResults: true
+            archiveArtifacts artifacts: 'run/**', allowEmptyArchive: true
+        }
+    }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "Drop everything on OVS2 (unsafe; the gate must catch it)",
+  "requested_by": "example (bad recommendation)",
+  "flows": [
+    {
+      "dpid": 32,
+      "table_id": 0,
+      "priority": 400,
+      "cookie": 4704364076870926338,
+      "match": {},
+      "actions": []
+    }
+  ],
+  "tests": [
+    {
+      "from": "host1",
+      "to": "192.168.100.1",
+      "expect": "reachable"
+    }
+  ]
+}

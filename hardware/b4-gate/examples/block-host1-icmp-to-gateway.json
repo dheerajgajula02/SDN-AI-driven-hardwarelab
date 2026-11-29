@@ -1,0 +1,29 @@
+{
+  "name": "Block host1 ICMP to the gateway at OVS1 ingress",
+  "requested_by": "example (AI analyst style recommendation)",
+  "flows": [
+    {
+      "dpid": 31,
+      "table_id": 0,
+      "priority": 300,
+      "cookie": 4704364076870926337,
+      "idle_timeout": 0,
+      "hard_timeout": 0,
+      "match": {
+        "in_port": 4,
+        "eth_type": 2048,
+        "ip_proto": 1,
+        "ipv4_src": "192.168.100.100",
+        "ipv4_dst": "192.168.100.1"
+      },
+      "actions": []
+    }
+  ],
+  "tests": [
+    {
+      "from": "host1",
+      "to": "192.168.100.1",
+      "expect": "unreachable"
+    }
+  ]
+}

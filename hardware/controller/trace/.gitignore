@@ -1,0 +1,7 @@
+machine-access.txt
+known_hosts
+preflight-snapshot.json
+backups/
+__pycache__/
+*.pyc
+evidence/*/raw/

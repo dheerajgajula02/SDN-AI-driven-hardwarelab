@@ -1,0 +1,6 @@
+private/
+raw/
+backups/
+__pycache__/
+*.pyc
+evidence/*/raw/
