@@ -9,7 +9,23 @@ import zlib
 COOKIE_BASE = 0x444A475700000000
 COOKIE_MASK = 0xffffffff00000000
 BOOT_COOKIES = (COOKIE_BASE | 1, COOKIE_BASE | 2, COOKIE_BASE | 3)
+HP_NEXT_TABLE_COOKIE = COOKIE_BASE | 4   # HP only: table 100 passes unmatched packets on to table 200
+DEFAULT_ROUTE_FLAG = 0x80000000          # set in the per-host cookie of the default-route (Internet) rules
 PRIORITY = 200
+# Default route to the router for any IPv4 a known host sends (the Internet). Kept below Walker's DHCP rules (50),
+# the gateway punts (80), the web rules (110), the DNS punts (140), the gateway ping rules (200) and every AI rule
+# (250/300), so all of those still win over it.
+INTERNET_PRIORITY = 45
+HP_TABLE, HP_SOFTWARE_TABLE = 100, 200
+
+
+def table_for(driver):
+    """HP's table 0 only passes packets to its hardware policy table 100; every other switch uses table 0."""
+    return HP_TABLE if driver == 'procurve' else 0
+
+
+def is_default_route(cookie):
+    return cookie & COOKIE_MASK == COOKIE_BASE and bool(cookie & DEFAULT_ROUTE_FLAG)
 
 
 def mac_bytes(value):
@@ -219,28 +235,80 @@ class GatewayEngine:
             self.history.append(record)
             self.history = self.history[-200:]
 
+    def boot_rules(self, dp):
+        """Rules a forwarding switch gets when it connects: send ARP and gateway pings to the controller.
+
+        HP's hardware table 100 can match only IP fields (no ARP, no MAC addresses: checked live, BAD_FIELD/BAD_TYPE),
+        so on HP the gateway pings are punted from table 100, a priority-1 catch-all passes every other packet on to
+        software table 200 (whose own default still drops it), and ARP is punted from table 200."""
+        t = self.topology
+        arp = {'eth_type': 0x0806}
+        to_gw = {'eth_type': 0x0800, 'ip_proto': 1, 'ipv4_dst': t.gateway}
+        from_gw = {'eth_type': 0x0800, 'ip_proto': 1, 'ipv4_src': t.gateway}
+        if t.drivers[dp] == 'procurve':
+            return [{'table_id': HP_TABLE, 'priority': 80, 'cookie': BOOT_COOKIES[1], 'match': to_gw, 'controller': True},
+                    {'table_id': HP_TABLE, 'priority': 80, 'cookie': BOOT_COOKIES[2], 'match': from_gw, 'controller': True},
+                    {'table_id': HP_TABLE, 'priority': 1, 'cookie': HP_NEXT_TABLE_COOKIE, 'match': {}, 'goto': HP_SOFTWARE_TABLE},
+                    {'table_id': HP_SOFTWARE_TABLE, 'priority': 80, 'cookie': BOOT_COOKIES[0], 'match': arp, 'controller': True}]
+        return [{'table_id': 0, 'priority': 80, 'cookie': cookie, 'match': match, 'controller': True}
+                for cookie, match in zip(BOOT_COOKIES, (arp, to_gw, from_gw))]
+
     def flow_plan(self, host, path):
-        cookie = COOKIE_BASE | max(16, zlib.crc32((host['ip'] + host['mac']).encode()))
+        """Per hop and direction: the gateway ping rule (as before) plus the default route for all of the host's IPv4
+        to and from the router (Internet access). HP rules leave out the MAC fields its table 100 cannot match."""
+        t = self.topology
+        crc = zlib.crc32((host['ip'] + host['mac']).encode()) & 0x7fffffff
+        cookie = COOKIE_BASE | max(16, crc)
+        route_cookie = COOKIE_BASE | DEFAULT_ROUTE_FLAG | crc
         plans = []
         for dp, ingress, output in path:
+            hp = t.drivers[dp] == 'procurve'
             for i, o, src, dst, smac, dmac in (
-                    (ingress, output, host['ip'], self.topology.gateway, host['mac'], self.topology.router_mac),
-                    (output, ingress, self.topology.gateway, host['ip'], self.topology.router_mac, host['mac'])):
-                if i == o or i not in self.topology.allowed[dp] or o not in self.topology.allowed[dp]:
+                    (ingress, output, host['ip'], t.gateway, host['mac'], t.router_mac),
+                    (output, ingress, t.gateway, host['ip'], t.router_mac, host['mac'])):
+                if i == o or i not in t.allowed[dp] or o not in t.allowed[dp]:
                     raise ValueError('Invalid data-only forwarding plan')
-                plans.append({'dpid': dp, 'cookie': cookie,
-                              'table_id': 100 if self.topology.drivers[dp] == 'procurve' else 0,
-                              'priority': PRIORITY, 'idle_timeout': 120, 'hard_timeout': 0,
-                              'match': {'in_port': i, 'eth_type': 0x0800, 'ip_proto': 1,
-                                        'ipv4_src': src, 'ipv4_dst': dst, 'eth_src': smac, 'eth_dst': dmac},
-                              'output': o})
+                ping = {'in_port': i, 'eth_type': 0x0800, 'ip_proto': 1, 'ipv4_src': src, 'ipv4_dst': dst}
+                route = {'in_port': i, 'eth_type': 0x0800, ('ipv4_src' if src == host['ip'] else 'ipv4_dst'): host['ip']}
+                if not hp:
+                    for match in (ping, route):
+                        match.update(eth_src=smac, eth_dst=dmac)
+                plans.append({'dpid': dp, 'cookie': cookie, 'table_id': table_for(t.drivers[dp]),
+                              'priority': PRIORITY, 'idle_timeout': 120, 'hard_timeout': 0, 'match': ping, 'output': o})
+                plans.append({'dpid': dp, 'cookie': route_cookie, 'table_id': table_for(t.drivers[dp]),
+                              'priority': INTERNET_PRIORITY, 'idle_timeout': 0, 'hard_timeout': 0, 'match': route, 'output': o})
         return plans
+
+    def routes(self):
+        """Current path for every known host (None when it has no live path to the router)."""
+        result = {}
+        for ip, host in self.hosts.items():
+            try:
+                result[ip] = (host, self.topology.route(host['dpid'], host['port']))
+            except ValueError:
+                result[ip] = (host, None)
+        return result
+
+    def path_text(self, path):
+        t = self.topology
+        if not path:
+            return None
+        standby = {frozenset((a, b)) for a, b, backup in t.links if backup}
+        hops = [t.names[dp] for dp, _, _ in path]
+        used = any(frozenset(((path[k][0], path[k][2]), (path[k + 1][0], path[k + 1][1]))) in standby
+                   for k in range(len(path) - 1))
+        return {'switches': hops, 'hops': [{'switch': t.names[d], 'in_port': i, 'out_port': o} for d, i, o in path],
+                'uses_standby_link': used}
 
     def status(self):
         t = self.topology
-        return {'application': 'dj_gateway', 'version': '0.1.0', 'mode': 'physical_gateway_forwarding',
+        return {'application': 'dj_gateway', 'version': '0.2.0', 'mode': 'physical_gateway_forwarding',
                 'gateway': {'ip': t.gateway, 'mac': t.router_mac, 'switch': t.names[t.router[0]], 'port': t.router[1]},
                 'hosts': list(self.hosts.values()), 'counts': dict(self.counts), 'recent_packets': self.history,
+                'paths': {ip: self.path_text(path) for ip, (host, path) in self.routes().items()},
+                'internet_default_route': {'priority': INTERNET_PRIORITY, 'cookie_flag': hex(DEFAULT_ROUTE_FLAG)},
+                'failover': 'Primary links first; the NSOT standby link (Arista1-HP1) is used only when no primary path is '
+                            'live. Paths are recomputed and rules replaced as soon as a port or switch changes state.',
                 'edge_ports': [{'switch': t.names[d], 'port': p, 'up': t.up(d, p)}
                                for d in sorted(t.ovs) for p in sorted(t.allowed[d]) if t.role(d, p) == 'host'],
                 'connected': sorted(t.names[d] for d in t.connected), 'flooding_enabled': False,

@@ -184,6 +184,13 @@ class CrosscheckTests(unittest.TestCase):
         self.assertIsNone(result['rules_agree'])
         self.assertIn('in_port', result['first_issue']['missing_fields'])
 
+    def test_host_named_by_ip_gets_the_same_packet_as_by_name(self):
+        self.nsot['hosts']['host1'].update(ip='192.168.100.103', mac='02:00:00:00:00:10')
+        by_name = build_packet(self.nsot, {'source': 'host1', 'destination': '1.1.1.1', 'hops': []})
+        by_ip = build_packet(self.nsot, {'source': '192.168.100.103', 'destination': '1.1.1.1', 'hops': []})
+        self.assertEqual(by_ip, by_name)
+        self.assertEqual(by_ip['ipv4_src'], '192.168.100.103')
+
     def test_stale_or_failed_flow_read_is_not_an_empty_table(self):
         self.snapshot['switches']['ovs1']['flow_error'] = 'TimeoutError'
         self.assertEqual(self.verify()['status'], 'unverified')

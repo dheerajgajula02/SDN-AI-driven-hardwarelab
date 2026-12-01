@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import time
 import urllib.parse
@@ -17,6 +18,13 @@ PROJECT = 'sdn-hardware'
 PROM = 'http://10.9.8.99:9090'
 GRAFANA = 'http://10.9.8.238:3000'
 RAW_PANEL = 'sdn_snmp_numeric{project="sdn-hardware"}'
+# Added 2026-11-30: per-port rates. Lifetime counters cannot show a surge; a rate over the last 2 minutes
+# next to the same rate averaged over the hour before (ending 5 minutes ago) can.
+RATE_SELECTOR = '{project="sdn-hardware",job="sdn_hardware"}'
+RATE_METRICS = ('rx_packets', 'tx_packets', 'rx_bytes', 'tx_bytes')
+# Added 2026-11-30: owners of installed rules, by cookie. Apps not listed in the NSOT default_flows:
+EXTRA_OWNERS = {0x4149: 'B2 change runner (AI, approved changes; cookie >> 48 == 0x4149)',
+                0x4150: 'B3 autopilot (cookie >> 48 == 0x4150)'}
 
 
 def canonical(value):
@@ -67,7 +75,10 @@ def collect(project_root=None):
         grafana = pool.submit(http, GRAFANA + '/api/ds/query', {
             'queries': queries, 'from': str(int((when - 120) * 1000)), 'to': str(int(when * 1000))}, token)
         dashboard = pool.submit(http, GRAFANA + '/api/dashboards/uid/sdn-hardware-overview', None, token)
+        rates = {key: pool.submit(http, PROM + '/api/v1/query?' + urllib.parse.urlencode({'query': expr, 'time': when}))
+                 for key, expr in rate_queries().items()}
         prom, grafana, dashboard = prom.result(), grafana.result(), dashboard.result()
+        rates = {key: dict(future.result(), query=rate_queries()[key]) for key, future in rates.items()}
     if prom.get('ok'):
         if prom['data'].get('status') != 'success':
             prom['ok'] = False
@@ -76,11 +87,105 @@ def collect(project_root=None):
                 labels = row['metric']
                 if labels.get('project') != PROJECT or labels.get('job') != 'sdn_hardware':
                     raise ValueError('Unrelated Prometheus sample blocked')
+    for result in rates.values():
+        for row in (result.get('data') or {}).get('data', {}).get('result', []) if result.get('ok') else []:
+            if row['metric'].get('project') != PROJECT or row['metric'].get('job') != 'sdn_hardware':
+                raise ValueError('Unrelated Prometheus sample blocked')
     return {'project': PROJECT, 'captured_at': utc(), 'evaluation_time': when,
-            'nsot': nsot, 'collector': snapshot, 'prometheus': prom,
+            'nsot': nsot, 'collector': snapshot, 'prometheus': prom, 'port_rates': rates,
             'grafana': grafana, 'dashboard': dashboard, 'dashboard_expressions': selected,
             'raw_panel_view': {'expression': RAW_PANEL, 'data_source': 'prometheus',
                                'note': 'Same raw numeric series are in the full SDN Prometheus vector; not queried twice.'}}
+
+
+def rate_queries():
+    queries = {}
+    for metric in RATE_METRICS:
+        series = 'sdn_port_%s_total%s' % (metric, RATE_SELECTOR)
+        queries[metric + '/last_2m'] = 'rate(%s[2m])' % series
+        # offset 5m: the usual rate is the hour BEFORE the last 5 minutes, so a surge is not part of its own baseline.
+        queries[metric + '/previous_1h_average'] = 'avg_over_time(rate(%s[2m])[1h:1m] offset 5m)' % series
+    return queries
+
+
+def port_rates(evidence):
+    """Per OpenFlow port: rate over the last 2 minutes, and the same rate averaged over the hour before the last 5 minutes.
+
+    Values are the original Prometheus strings (per second). Inputs saved before 2026-11-30 have no rates."""
+    raw = evidence.get('port_rates')
+    if not raw:
+        return {'available': False, 'reason': 'not collected in this input'}
+    rows, failures = {}, {}
+    for key, result in sorted(raw.items()):
+        if not result.get('ok') or result['data'].get('status') != 'success':
+            failures[key] = {k: result.get(k) for k in ('error_type', 'http_status')}
+            continue
+        for row in result['data']['data']['result']:
+            label = row['metric']
+            item = rows.setdefault((label.get('device'), label.get('port')),
+                                   {'device': label.get('device'), 'port': label.get('port')})
+            item[key.replace('/', '_per_s_')] = row['value'][1]
+    for item in rows.values():
+        for metric in ('rx_packets', 'tx_packets'):
+            try:
+                now = float(item[metric + '_per_s_last_2m'])
+                usual = float(item[metric + '_per_s_previous_1h_average'])
+            except (KeyError, ValueError):
+                continue
+            # 1 packet/s floor so an idle port's tiny baseline does not turn noise into a huge ratio.
+            item[metric + '_times_usual'] = round(now / max(usual, 1.0), 1)
+    return {'available': True, 'source': 'prometheus (sdn_port_*_total, job sdn_hardware)',
+            'queries': {k: v.get('query') for k, v in raw.items()}, 'evaluated_at': evidence.get('evaluation_time'),
+            'ports': sorted(rows.values(), key=lambda r: (str(r['device']), str(r['port']))),
+            'failed_queries': failures}
+
+
+def app_namespaces(nsot):
+    """Cookie owners from the NSOT default_flows: 64-bit cookies are owned by their high 32 bits, short ones exactly."""
+    exact, prefix = {}, {}
+    for entry in nsot.get('default_flows', []):
+        for text in entry.get('cookies', []):
+            match = re.match(r'0x([0-9A-Fa-f]+)', str(text))
+            if not match:
+                continue
+            digits = match.group(1)
+            if len(digits) >= 8:
+                prefix[int(digits[:8], 16)] = entry.get('app')
+            else:
+                exact[int(digits, 16)] = entry.get('app')
+    return exact, prefix
+
+
+def rule_owners(nsot, records):
+    """Which application owns each installed rule. Code, not the model, does this lookup."""
+    exact, prefix = app_namespaces(nsot)
+    counts, unknown, failed = {}, [], []
+    for name in sorted(nsot.get('switches', {})):
+        record = records.get(name + ':flow', {})
+        try:
+            flows = [f for table in json.loads(record['body']).values() for f in table] if record.get('ok') else None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            flows = None
+        if flows is None:
+            failed.append(name)
+            continue
+        for flow in flows:
+            cookie = flow.get('cookie', 0)
+            owner = (exact.get(cookie) or prefix.get(cookie >> 32) or EXTRA_OWNERS.get(cookie >> 48)
+                     or ('switch default (cookie 0)' if cookie == 0 else None))
+            counts.setdefault(name, {}).setdefault(owner or 'UNKNOWN', 0)
+            counts[name][owner or 'UNKNOWN'] += 1
+            if owner is None:
+                unknown.append({'device': name, 'source': 'collector/records/' + name + ':flow', 'cookie': hex(cookie),
+                                'table_id': flow.get('table_id'), 'priority': flow.get('priority'),
+                                'match': flow.get('match'), 'actions': flow.get('actions'),
+                                'packet_count': flow.get('packet_count'), 'duration_sec': flow.get('duration_sec')})
+    return {'rule': 'Owner = the application whose cookie namespace (NSOT default_flows) matches the rule cookie. '
+                    'A rule with no owner was installed by no known application.',
+            'known_namespaces': {'exact': {hex(k): v for k, v in exact.items()},
+                                 'high_32_bits': {hex(k): v for k, v in prefix.items()},
+                                 'high_16_bits': {hex(k): v for k, v in EXTRA_OWNERS.items()}},
+            'rules_per_owner': counts, 'unknown_owner_rules': unknown, 'unreadable_flow_tables': failed}
 
 
 def plant_fixture(evidence):
@@ -239,6 +344,8 @@ def sources(evidence):
             except (ValueError, TypeError, StopIteration):
                 pass
     core['capture/observed_ports'] = observations
+    core['capture/rule_owners'] = rule_owners(evidence['nsot'], snapshot.get('records', {}))
+    core['capture/port_rates'] = port_rates(evidence)
     prometheus = evidence['prometheus']
     if prometheus.get('ok'):
         rows = prometheus['data']['data']['result']

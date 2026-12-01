@@ -31,27 +31,28 @@ Jenkins could not be reached.
 ## What happens to a candidate flow
 
 1. **Unit tests** (`tests/`) for the gate itself.
-2. **Pull the live NSOT, then validate against it statically.** Every run fetches the NSOT from
-   `http://10.9.8.126:8810/nsot.json`. That feed is the `sdn-nsot-feed` service on controller .70, NetBird only,
-   source in `../nsot-feed/`. It serves `/etc/sdn/nsot.json`, the same file the production
-   bootstrap, trace, gateway, DNS and DHCP apps load. If the feed is unreachable, the run fails rather than using a stale
-   copy. The fetched file is what the VMs use, and its hash, source and modification time go into the report.
-   (`tests/fixtures/nsot.json` exists only for the unit tests.) The candidate must use known DPIDs and NSOT
-   data ports, and table 100 on the HP. Its cookies must be in the AI namespace `0x4149…`. It must not touch
-   management `10.200.0.0/24` or drop DHCP/DNS/management TCP.
-3. **Spin up the virtual topology** on the existing SDN virtual-lab VMs:
+2. **Load the candidate and the NSOT copy** (user's choice, 2026-12-01: no static validation). Every run uses
+   `nsot.json` in this folder, a fixed copy of the controller's `/etc/sdn/nsot.json`. To refresh it, copy that file
+   here. The B2 runner only accepts a report whose NSOT hash equals `/etc/sdn/nsot.json`, so refresh the copy whenever
+   the controller's file changes. (`tests/fixtures/nsot.json` exists only for the unit tests.)
+3. **Virtual lab: reuse + reinstall NSOT.** The lab stays up between runs (user's choice, 2026-12-01). Each run
+   reinstalls the NSOT defaults: stop the gate's Ryu, delete every flow on the b4 switches (HP keeps table 0 → 100),
+   clear the hosts' ARP caches, start Ryu again with the NSOT copy; the gateway app then installs its default rules.
+   The lab is built from scratch only when it is not running or was built from another NSOT. The lab:
    - `sdn-controllers`: a separate Ryu 4.34 instance on `10.224.78.132:6653`, with its REST API on
      `127.0.0.1:8090`. It runs the production `bootstrap_controller.py`, `ryu.app.ofctl_rest` and `gateway_app.py`.
    - `mininet-ofm`: `vm/b4_topo.py` builds the NSOT in Mininet. All five switches keep their real DPIDs and
      OpenFlow port numbers. The router is `192.168.100.1` with its real MAC, and host1 is attached to OVS1 port 4.
      The HP keeps table 0 → 100.
 4. **NSOT check**: the controller admits exactly the five NSOT DPIDs, with the NSOT port numbers.
-5. **Baseline ping**: host1 → gateway must work.
+5. **Baseline ping**: host1 → gateway and host2 → gateway must work.
 6. **Install the candidate** through Ryu REST, then read it back from the switch.
-7. **Ping tests after the change**: the candidate's own expectations, plus the protected default that host1
-   reaches the gateway, plus a check that all datapaths are still connected.
+7. **Ping tests after the change**: host1 → gateway and host2 → gateway again, plus a check that all datapaths are
+   still connected. The candidate's own tests are not run.
 8. **Report**: `run/report.json` gives PASS or FAIL. It is bound to the hashes of the candidate, the NSOT and the
-   gate code. Flow dumps, the Ryu/Mininet logs and JUnit results are archived too. The lab is always torn down.
+   gate code. Flow dumps, the Ryu/Mininet logs and JUnit results are archived too.
+9. **Reset**: after every run, pass or fail, the NSOT defaults are reinstalled the same way, so the lab is back to
+   default (both hosts reach the gateway). `python3 sdn_gate.py destroy` removes the lab by hand.
 
 A PASS only allows the candidate to go to **B2 human approval**. The job never writes to physical devices.
 
@@ -66,16 +67,22 @@ A PASS only allows the candidate to go to **B2 human approval**. The job never w
  "tests": [{"from": "host1", "to": "192.168.100.1", "expect": "unreachable"}]}
 ```
 
-`flows` use the Ryu `ofctl_rest` `/stats/flowentry/add` format, with decimal DPIDs, so the same entries could
-later be sent to the hardware controller. `actions: []` means drop.
+`flows` use the Ryu `ofctl_rest` `/stats/flowentry/add` format, with decimal DPIDs, so the same entries can be
+sent to the hardware controller. `actions: []` means drop.
+
+Two optional lists support undoing a change (used by the B2 intent runner on the controller):
+- `existing`: rules the pipeline already put on the hardware. They are installed in the virtual lab before the
+  baseline, so the change is tested on top of what production runs.
+- `remove`: rules to delete with `/stats/flowentry/delete_strict` (exact cookie). After the change the gate checks
+  that the rule is gone.
 
 Examples in `examples/`:
 
 | Example | Expected result |
 |---|---|
-| `block-host1-icmp-to-gateway` | PASS: the block works and nothing else breaks |
+| `block-host1-icmp-to-gateway` | FAIL at the ping tests after the change (host1 → gateway is one of the two tests) |
 | `bad-drop-all-ovs2` | FAIL at the ping tests after the change |
-| `reject-management-port` | FAIL at static validation |
+| `reject-management-port` | no static check anymore: only the ping tests decide (not re-run since 2026-12-01) |
 
 ## Isolation
 
@@ -87,12 +94,30 @@ Examples in `examples/`:
 - **VM logins** are folder-scoped Jenkins credentials (`sdnb4-mininet`, `sdnb4-controller`). SSH host keys are
   pinned in `known_hosts`.
 
-## Limits
+## What the virtual copy cannot show (limits)
 
-- The Arista and HP switches are emulated by OVS 2.0.2, using the physical DPIDs and port numbers and the HP
-  table-0→100 pipeline. Vendor table restrictions and meters are not reproduced.
-- The DHCP (Walker) and DNS (Sang) apps are not in the virtual copy. Hosts use their NSOT IP/MAC once recorded,
-  and until then a static lab address (host1: `192.168.100.100/24`).
+The gate runs the change on Mininet bridges built from the live NSOT: the physical DPIDs and port numbers, the HP
+table 0→100 pipeline and the production gateway app (default route, failover, HP table 100/200 rules; synced
+2026-11-30). A PASS shows that the rule does what its tests say on this copy. It does not prove the following, which
+only the real switches show:
+
+- **HP table restrictions.** The real HP1 hardware table 100 matches IP fields only. It rejects Ethernet addresses
+  (OpenFlow error BAD_MATCH code 0), ARP (code 6) and a match on `in_port` alone (code 5). The virtual "HP" is OVS
+  and accepts all of them, so a rule that is fine in the gate can be refused by HP1. After Apply, the B2 runner reads
+  every rule back from the switch, so a refused rule shows up as failed and is never reported as installed.
+- **Arista behaviour.** The real Aristas expose one OpenFlow table (no goto) and may report cookie 0 on packet-ins.
+  They also report a shut port differently from their peer: when Arista1 Ethernet19 is shut, HP1 port 1 still says
+  up. In Mininet both ends of a virtual link always change together.
+- **Capacity and speed.** Rule-table size (TCAM), how fast a switch accepts rules, line-rate forwarding, and HP's
+  slower software table 200 are not modelled. A change that fits the copy can still overflow a real table.
+- **Meters and QoS.** Not reproduced, and not supported for AI changes (rate-limit requests are refused before the
+  gate).
+- **Physical faults.** Cable pulls, optics, LLDP and link flaps are not simulated. Real failover was tested
+  separately (`evidence/20261130T112500Z_failover`).
+- **Other apps and the outside world.** Walker's DHCP app and the DNS filter are not in the copy, and the router is
+  a Linux namespace with no Internet behind it, so tests can only target the gateway and the hosts. Hosts use their
+  NSOT IP/MAC (host1 192.168.100.103, host2 192.168.100.104).
+- **OVS version.** The virtual lab uses OVS 2.0.2; OVS1/OVS2 run OVS 3.7.1, so field support can differ slightly.
 
 ## Updating
 

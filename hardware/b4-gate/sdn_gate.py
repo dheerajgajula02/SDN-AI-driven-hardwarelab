@@ -2,8 +2,9 @@
 """SDN hardware B4 gate (run by Jenkins sdn-hardware/flow-validation on Boulder).
 
 A candidate OpenFlow change, for example one the AI analyst recommends, is
-checked against the physical NSOT and then installed in a virtual copy of the
-physical topology on the existing SDN virtual-lab VMs:
+installed in a virtual copy of the physical topology, built from the NSOT copy
+in this folder (nsot.json), on the existing SDN virtual-lab VMs. There is no
+static validation (user's choice, 2026-12-01): ping, install, ping again.
 
   mininet-ofm      Mininet builds the NSOT switches (same DPIDs and OpenFlow
                    port numbers), links, router and host, all named b4*.
@@ -15,7 +16,8 @@ the hardware path, where B2 human approval still applies. The reference team's
 virtual lab on the same VMs (Ryu 6633/8080, bridges cisco1..ovs2) is never
 touched: everything here is b4-prefixed or under ~/sdn-b4.
 
-Steps: validate, deploy, nsot, baseline, apply, verify, report, destroy.
+Steps: validate, deploy, nsot, baseline, apply, verify, report, reset (after every run: back to the NSOT
+defaults, the lab stays up), destroy (only by hand: removes the lab).
 VM passwords come from Jenkins credentials (SDNB4_MININET_PSW, SDNB4_CTL_PSW).
 """
 import argparse
@@ -28,15 +30,14 @@ import shlex
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
 APPS = HERE / 'apps'
-# The NSOT is pulled live from the controller on every run (the same file the
-# production apps load); NSOT_PATH then points at that run's copy.
-NSOT_FEED = os.environ.get('SDNB4_NSOT_URL', 'http://10.9.8.126:8810/nsot.json')
+# Every run uses this fixed copy of the controller's /etc/sdn/nsot.json (user's choice, 2026-12-01; refresh it by
+# copying that file here). NSOT_PATH then points at the run's copy.
+NSOT_COPY = HERE / 'nsot.json'
 NSOT_PATH = None
 KNOWN_HOSTS = HERE / 'known_hosts'
 VMS = {
@@ -50,7 +51,8 @@ RYU = '/home/sdn/ryu-py3/bin/ryu-manager'
 PREFIX = 'b4'
 AI_COOKIE_PREFIX = 0x4149  # "AI": candidate flows own this cookie namespace
 MATCH_FIELDS = {'in_port', 'eth_type', 'eth_src', 'eth_dst', 'ip_proto', 'ipv4_src', 'ipv4_dst',
-                'tcp_src', 'tcp_dst', 'udp_src', 'udp_dst', 'icmpv4_type', 'icmpv4_code'}
+                'tcp_src', 'tcp_dst', 'udp_src', 'udp_dst', 'icmpv4_type', 'icmpv4_code',
+                'arp_spa', 'arp_tpa'}  # ARP sender/target IPv4 (B2 allow rules forward ARP between two hosts)
 
 
 class GateError(Exception):
@@ -65,28 +67,16 @@ def load_nsot():
     return json.loads(Path(NSOT_PATH).read_text())
 
 
-def fetch_nsot(w):
-    """Pull the current NSOT from the controller's feed; fail closed if unavailable."""
+def copy_nsot(w):
+    """Put the fixed NSOT copy into this run's folder; every later step and the virtual lab use it."""
     global NSOT_PATH
-    try:
-        with urllib.request.urlopen(NSOT_FEED, timeout=10) as r:
-            raw, headers = r.read(), r.headers
-        json.loads(raw.decode())
-    except (OSError, ValueError) as e:
-        w.record('validate', 'pulled live NSOT from the controller', False, '%s: %s' % (NSOT_FEED, e))
-        raise GateError('could not pull the live NSOT; refusing to test against a stale copy')
-    digest = hashlib.sha256(raw).hexdigest()
-    if headers.get('X-NSOT-SHA256') and headers['X-NSOT-SHA256'] != digest:
-        w.record('validate', 'pulled live NSOT from the controller', False, 'hash mismatch in transfer')
-        raise GateError('NSOT hash mismatch')
+    raw = NSOT_COPY.read_bytes()
     w.file('nsot.json').write_bytes(raw)
     NSOT_PATH = w.file('nsot.json')
-    meta = {'url': NSOT_FEED, 'source': headers.get('X-NSOT-Source'), 'sha256': digest,
-            'last_modified': headers.get('Last-Modified'),
-            'fetched_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
-    w.save('nsot-source.json', meta)
-    w.record('validate', 'pulled live NSOT from the controller', True,
-             '%s sha256 %s, modified %s' % (meta['source'], digest[:12], meta['last_modified']))
+    digest = hashlib.sha256(raw).hexdigest()
+    w.save('nsot-source.json', {'source': 'gate copy nsot.json (of the controller /etc/sdn/nsot.json)',
+                                'sha256': digest})
+    w.record('validate', 'NSOT copy loaded', True, 'nsot.json sha256 %s' % digest[:12])
 
 
 def sha256(path):
@@ -181,85 +171,121 @@ def rest(method, path, body=None):
 
 # --------------------------------------------------------------------------- validate
 
+def rule_key(f):
+    """What identifies one rule on a switch (used to match a removal to an installed rule)."""
+    return json.dumps([f.get('dpid'), f.get('table_id', 0), f.get('priority'), f.get('cookie'), f.get('match')],
+                      sort_keys=True)
+
+
+def flow_errors(tag, f, nsot, removal=False):
+    """Checks for one flow entry. A removal names a rule; it carries no actions."""
+    errors = []
+    if not isinstance(f, dict):
+        return [tag + ' must be an object']
+    known = dpids(nsot)
+    dp = f.get('dpid')
+    if type(dp) is not int or dp not in known:
+        return ['%s dpid %r is not an NSOT switch' % (tag, dp)]
+    mgmt = ipaddress.ip_network(nsot['management']['subnet'])
+    protected_tcp = set(nsot['protected_flows']['management']['tcp_ports'])
+    protected_udp = set(nsot['protected_flows']['dhcp']['ports']) | set(nsot['protected_flows']['dns']['ports'])
+    name = known[dp]
+    sw = nsot['switches'][name]
+    ports = set(sw['openflow_ports'].values())
+    want_table = 100 if sw['driver'] == 'procurve' else 0
+    if f.get('table_id', 0) != want_table:
+        errors.append('%s %s rules belong in table %d' % (tag, name, want_table))
+    pr = f.get('priority')
+    if type(pr) is not int or not 1 <= pr <= 65535:
+        errors.append(tag + ' priority must be 1-65535')
+    ck = f.get('cookie')
+    if type(ck) is not int or ck >> 48 != AI_COOKIE_PREFIX:
+        errors.append('%s cookie must be in the AI namespace 0x%04X000000000000' % (tag, AI_COOKIE_PREFIX))
+    if removal and f.get('cookie_mask', (1 << 64) - 1) != (1 << 64) - 1:
+        errors.append(tag + ' a removal must match the exact cookie (cookie_mask all ones)')
+    for t in ('idle_timeout', 'hard_timeout'):
+        if type(f.get(t, 0)) is not int or not 0 <= f.get(t, 0) <= 86400:
+            errors.append('%s %s must be 0-86400' % (tag, t))
+    m = f.get('match', {})
+    if not isinstance(m, dict) or (removal and not m):
+        return errors + [tag + ' match must be an object' + (' naming the rule' if removal else '')]
+    extra = set(m) - MATCH_FIELDS
+    if extra:
+        errors.append('%s unsupported match fields %s' % (tag, sorted(extra)))
+    if 'in_port' in m and m['in_port'] not in ports:
+        errors.append('%s in_port %r is not a data port of %s %s' % (tag, m['in_port'], name, sorted(ports)))
+    if any(k in m for k in ('ip_proto', 'ipv4_src', 'ipv4_dst')) and m.get('eth_type') != 0x0800:
+        errors.append(tag + ' IPv4 fields need eth_type 2048')
+    if any(k in m for k in ('tcp_src', 'tcp_dst')) and m.get('ip_proto') != 6:
+        errors.append(tag + ' TCP ports need ip_proto 6')
+    if any(k in m for k in ('udp_src', 'udp_dst')) and m.get('ip_proto') != 17:
+        errors.append(tag + ' UDP ports need ip_proto 17')
+    if any(k in m for k in ('icmpv4_type', 'icmpv4_code')) and m.get('ip_proto') != 1:
+        errors.append(tag + ' ICMP fields need ip_proto 1')
+    if any(k in m for k in ('arp_spa', 'arp_tpa')) and m.get('eth_type') != 0x0806:
+        errors.append(tag + ' ARP fields need eth_type 2054')
+    for k in ('ipv4_src', 'ipv4_dst', 'arp_spa', 'arp_tpa'):
+        if k in m:
+            try:
+                net = ipaddress.ip_network(str(m[k]), strict=False)
+            except ValueError:
+                errors.append('%s %s is not an IPv4 address/prefix' % (tag, k))
+                continue
+            if net.overlaps(mgmt):
+                errors.append('%s %s touches the management network %s' % (tag, k, mgmt))
+    if removal:
+        if 'actions' in f:
+            errors.append(tag + ' a removal carries no actions')
+        return errors
+    actions = f.get('actions', [])
+    if not isinstance(actions, list):
+        return errors + [tag + ' actions must be a list ([] means drop)']
+    for a in actions:
+        if not isinstance(a, dict) or a.get('type') != 'OUTPUT':
+            errors.append('%s only OUTPUT actions (or [] to drop) are allowed' % tag)
+        elif a.get('port') != 'CONTROLLER' and a.get('port') not in ports:
+            errors.append('%s output port %r is not a data port of %s' % (tag, a.get('port'), name))
+    if not actions:
+        if m.get('ip_proto') == 6 and (protected_tcp & {m.get('tcp_src'), m.get('tcp_dst')}):
+            errors.append(tag + ' drops protected management TCP traffic')
+        if m.get('ip_proto') == 17 and (protected_udp & {m.get('udp_src'), m.get('udp_dst')}):
+            errors.append(tag + ' drops protected DHCP/DNS traffic')
+    return errors
+
+
 def validate_candidate(candidate, nsot):
-    """Static checks against the NSOT. Returns a list of error strings."""
+    """Static checks against the NSOT. Returns a list of error strings.
+
+    flows     rules to add (Ryu /stats/flowentry/add format)
+    remove    rules to delete exactly (/stats/flowentry/delete_strict); each must be in existing
+    existing  rules this pipeline already put on the hardware; reproduced in the virtual lab
+              before the baseline so the change is tested on top of what production runs
+    """
     errors = []
     if not isinstance(candidate, dict):
         return ['candidate must be a JSON object']
-    flows = candidate.get('flows')
     if not isinstance(candidate.get('name'), str) or not candidate['name'].strip():
         errors.append('name is required')
-    if not isinstance(flows, list) or not 1 <= len(flows) <= 20:
-        return errors + ['flows must be a list of 1-20 flow entries']
-    known = dpids(nsot)
-    mgmt = ipaddress.ip_network(nsot['management']['subnet'])
+    flows, remove, existing = (candidate.get(k, []) for k in ('flows', 'remove', 'existing'))
+    if not isinstance(flows, list) or len(flows) > 20:
+        return errors + ['flows must be a list of at most 20 flow entries']
+    if not isinstance(remove, list) or len(remove) > 20:
+        return errors + ['remove must be a list of at most 20 rules']
+    if not isinstance(existing, list) or len(existing) > 50:
+        return errors + ['existing must be a list of at most 50 rules']
+    if not flows and not remove:
+        return errors + ['the candidate must add (flows) or remove (remove) at least one rule']
     lan = ipaddress.ip_interface(nsot['router']['lan_ip']).network
-    protected_tcp = set(nsot['protected_flows']['management']['tcp_ports'])
-    protected_udp = set(nsot['protected_flows']['dhcp']['ports']) | set(nsot['protected_flows']['dns']['ports'])
     for i, f in enumerate(flows):
-        tag = 'flow[%d]' % i
-        if not isinstance(f, dict):
-            errors.append(tag + ' must be an object')
-            continue
-        dp = f.get('dpid')
-        if type(dp) is not int or dp not in known:
-            errors.append('%s dpid %r is not an NSOT switch' % (tag, dp))
-            continue
-        name = known[dp]
-        sw = nsot['switches'][name]
-        ports = set(sw['openflow_ports'].values())
-        want_table = 100 if sw['driver'] == 'procurve' else 0
-        if f.get('table_id', 0) != want_table:
-            errors.append('%s %s rules belong in table %d' % (tag, name, want_table))
-        pr = f.get('priority')
-        if type(pr) is not int or not 1 <= pr <= 65535:
-            errors.append(tag + ' priority must be 1-65535')
-        ck = f.get('cookie')
-        if type(ck) is not int or ck >> 48 != AI_COOKIE_PREFIX:
-            errors.append('%s cookie must be in the AI namespace 0x%04X000000000000' % (tag, AI_COOKIE_PREFIX))
-        for t in ('idle_timeout', 'hard_timeout'):
-            if type(f.get(t, 0)) is not int or not 0 <= f.get(t, 0) <= 86400:
-                errors.append('%s %s must be 0-86400' % (tag, t))
-        m = f.get('match', {})
-        if not isinstance(m, dict):
-            errors.append(tag + ' match must be an object')
-            continue
-        extra = set(m) - MATCH_FIELDS
-        if extra:
-            errors.append('%s unsupported match fields %s' % (tag, sorted(extra)))
-        if 'in_port' in m and m['in_port'] not in ports:
-            errors.append('%s in_port %r is not a data port of %s %s' % (tag, m['in_port'], name, sorted(ports)))
-        if any(k in m for k in ('ip_proto', 'ipv4_src', 'ipv4_dst')) and m.get('eth_type') != 0x0800:
-            errors.append(tag + ' IPv4 fields need eth_type 2048')
-        if any(k in m for k in ('tcp_src', 'tcp_dst')) and m.get('ip_proto') != 6:
-            errors.append(tag + ' TCP ports need ip_proto 6')
-        if any(k in m for k in ('udp_src', 'udp_dst')) and m.get('ip_proto') != 17:
-            errors.append(tag + ' UDP ports need ip_proto 17')
-        if any(k in m for k in ('icmpv4_type', 'icmpv4_code')) and m.get('ip_proto') != 1:
-            errors.append(tag + ' ICMP fields need ip_proto 1')
-        for k in ('ipv4_src', 'ipv4_dst'):
-            if k in m:
-                try:
-                    net = ipaddress.ip_network(str(m[k]), strict=False)
-                except ValueError:
-                    errors.append('%s %s is not an IPv4 address/prefix' % (tag, k))
-                    continue
-                if net.overlaps(mgmt):
-                    errors.append('%s %s touches the management network %s' % (tag, k, mgmt))
-        actions = f.get('actions', [])
-        if not isinstance(actions, list):
-            errors.append(tag + ' actions must be a list ([] means drop)')
-            continue
-        for a in actions:
-            if not isinstance(a, dict) or a.get('type') != 'OUTPUT':
-                errors.append('%s only OUTPUT actions (or [] to drop) are allowed' % tag)
-            elif a.get('port') != 'CONTROLLER' and a.get('port') not in ports:
-                errors.append('%s output port %r is not a data port of %s' % (tag, a.get('port'), name))
-        if not actions:
-            if m.get('ip_proto') == 6 and (protected_tcp & {m.get('tcp_src'), m.get('tcp_dst')}):
-                errors.append(tag + ' drops protected management TCP traffic')
-            if m.get('ip_proto') == 17 and (protected_udp & {m.get('udp_src'), m.get('udp_dst')}):
-                errors.append(tag + ' drops protected DHCP/DNS traffic')
+        errors += flow_errors('flow[%d]' % i, f, nsot)
+    for i, f in enumerate(existing):
+        errors += flow_errors('existing[%d]' % i, f, nsot)
+    installed = {rule_key(f) for f in existing if isinstance(f, dict)}
+    for i, f in enumerate(remove):
+        problems = flow_errors('remove[%d]' % i, f, nsot, removal=True)
+        if not problems and rule_key(f) not in installed:
+            problems.append('remove[%d] is not one of the existing pipeline rules' % i)
+        errors += problems
     tests = candidate.get('tests', [])
     if not isinstance(tests, list) or len(tests) > 10:
         errors.append('tests must be a list of at most 10 ping tests')
@@ -278,13 +304,10 @@ def validate_candidate(candidate, nsot):
 
 
 def ping_tests(candidate, nsot):
-    """Candidate tests plus the protected default (every host reaches the gateway)."""
-    tests = list(candidate.get('tests', []))
+    """The pipeline's ping tests, as the user chose (2026-11-30): every NSOT host (host1, host2) must reach the
+    default gateway. Tests sent with the candidate are not run."""
     gw = gateway_ip(nsot)
-    for host in nsot['hosts']:
-        if not any(t['from'] == host and t['to'] == gw for t in tests):
-            tests.append({'from': host, 'to': gw, 'expect': 'reachable', 'default': True})
-    return tests
+    return [{'from': host, 'to': gw, 'expect': 'reachable', 'default': True} for host in nsot['hosts']]
 
 
 # --------------------------------------------------------------------------- VM lifecycle
@@ -324,27 +347,27 @@ def launch(log, pidfile, argv, python='python3'):
 
 
 def step_validate(w, args):
-    fetch_nsot(w)
-    nsot = load_nsot()
+    """Load the NSOT copy and the candidate. No validation of the candidate (user's choice, 2026-12-01)."""
+    copy_nsot(w)
     try:
         candidate = json.loads(Path(args.candidate).read_text())
+        if not isinstance(candidate, dict):
+            raise ValueError('expected a JSON object')
     except (OSError, ValueError, TypeError) as e:
         w.record('validate', 'candidate is JSON', False, str(e))
         raise GateError('candidate is not readable JSON')
-    errors = validate_candidate(candidate, nsot)
     w.save('candidate.json', candidate)
     w.save('identity.json', {
         'candidate_sha256': hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest(),
         'nsot_sha256': sha256(NSOT_PATH), 'nsot_source': w.load('nsot-source.json'),
         'gate_tree_sha256': tree_hash(HERE),
         'apps': {str(p.relative_to(APPS)): sha256(p) for p in sorted(APPS.rglob('*.py'))}})
-    if not w.record('validate', 'candidate matches NSOT and safety rules', not errors, '; '.join(errors)):
-        raise GateError('static validation failed')
+    w.record('validate', 'candidate loaded', True, '%d flows, %d removals'
+             % (len(candidate.get('flows') or []), len(candidate.get('remove') or [])))
 
 
-def step_deploy(w, args):
-    """Spin up: own Ryu on the controller VM, then the b4 Mininet topology."""
-    ssh('mininet', MININET_CLEANUP, sudo=True)
+def start_controller(w, record=True):
+    """Start the gate's own Ryu on the controller VM with the apps and the NSOT copy; wait for its REST API."""
     ssh('controller', CONTROLLER_CLEANUP)
     busy = ssh('controller', 'ss -ltn | grep -E ":(%d|%d) " || true' % (OF_PORT, REST_PORT)).stdout.strip()
     if busy:
@@ -352,7 +375,7 @@ def step_deploy(w, args):
     c = VMS['controller']['dir']
     ssh('controller', 'rm -rf %s/apps && mkdir -p %s' % (c, c))
     upload('controller', [APPS], c + '/')
-    upload('controller', [NSOT_PATH], c + '/apps/nsot.json')  # the live NSOT pulled for this run
+    upload('controller', [NSOT_PATH], c + '/apps/nsot.json')  # the gate's NSOT copy
     argv = [RYU, '--ofp-listen-host', CONTROLLER_LAN, '--ofp-tcp-listen-port', str(OF_PORT),
             '--wsapi-host', '127.0.0.1', '--wsapi-port', str(REST_PORT), c + '/apps/bootstrap_controller.py',
             'ryu.app.ofctl_rest', c + '/apps/gateway_app.py']
@@ -367,10 +390,72 @@ def step_deploy(w, args):
         time.sleep(1)
     else:
         log = ssh('controller', 'tail -20 %s/ryu.log' % c, check=False).stdout
-        w.record('deploy', 'controller apps started (bootstrap, ofctl_rest, gateway)', False, log[-500:])
+        if record:
+            w.record('deploy', 'controller apps started (bootstrap, ofctl_rest, gateway)', False, log[-500:])
         raise GateError('Ryu did not start on the controller VM')
-    w.record('deploy', 'controller apps started (bootstrap, ofctl_rest, gateway)', True,
-             'ryu %s:%d, REST localhost:%d' % (CONTROLLER_LAN, OF_PORT, REST_PORT))
+    if record:
+        w.record('deploy', 'controller apps started (bootstrap, ofctl_rest, gateway)', True,
+                 'ryu %s:%d, REST localhost:%d' % (CONTROLLER_LAN, OF_PORT, REST_PORT))
+
+
+def lab_running():
+    """The b4 Mininet lab is up and was built from this NSOT copy: (True, ready) or (False, why)."""
+    m = VMS['mininet']['dir']
+    p = ssh('mininet', 'd=%s; [ -f $d/topo.pid ] && grep -q b4_topo /proc/$(cat $d/topo.pid)/cmdline 2>/dev/null '
+                       '&& [ -f $d/ready.json ] && sha256sum $d/nsot.json | cut -d" " -f1 && cat $d/ready.json && echo '
+                       '&& ovs-vsctl list-br | grep -c "^b4"' % m, sudo=True, check=False)
+    lines = p.stdout.strip().splitlines()
+    if p.returncode or len(lines) < 3:
+        return False, 'no virtual lab running'
+    if lines[0] != sha256(NSOT_PATH):
+        return False, 'the running lab was built from another NSOT'
+    try:
+        ready, bridges = json.loads('\n'.join(lines[1:-1])), int(lines[-1])
+    except ValueError:
+        return False, 'the running lab state is unreadable'
+    if bridges != len(load_nsot()['switches']):
+        return False, 'the running lab has %d b4 bridges' % bridges
+    return True, ready
+
+
+def wait_datapaths(seconds=90):
+    want = set(dpids(load_nsot()))
+    connected = set()
+    for _ in range(seconds // 2):
+        connected = set(rest('GET', '/stats/switches') or [])
+        if connected == want:
+            return True
+        time.sleep(2)
+    return False
+
+
+def reinstall_nsot(w, ready, record=True):
+    """Put the running lab back to the NSOT defaults: stop Ryu, delete every flow on the b4 switches (HP keeps its
+    table 0 -> 100 pipeline), clear the hosts' ARP caches, then start Ryu again with the NSOT copy. When the switches
+    reconnect, the gateway app installs its default rules, so both hosts can ping the gateway again."""
+    ssh('controller', CONTROLLER_CLEANUP)
+    nsot = load_nsot()
+    cmds = []
+    for name, sw in sorted(nsot['switches'].items()):
+        cmds.append('ovs-ofctl -O OpenFlow13 del-flows %s%s' % (PREFIX, name))
+        if sw['driver'] == 'procurve':
+            cmds.append("ovs-ofctl -O OpenFlow13 add-flow %s%s 'table=0,priority=0,actions=goto_table:100'" % (PREFIX, name))
+    for pid in list(ready['hosts'].values()) + [ready['router']]:
+        cmds.append('mnexec -a %d ip neigh flush all' % int(pid))
+    ssh('mininet', ' && '.join(cmds), sudo=True)
+    start_controller(w, record=False)
+    if not wait_datapaths():
+        raise GateError('the switches did not reconnect after the NSOT reinstall')
+    time.sleep(3)  # let the gateway app install its rules and record port states
+    if record:
+        w.record('deploy', 'virtual lab reused, NSOT defaults reinstalled', True,
+                 'bridges %s; all flows cleared, controller apps restarted with the NSOT copy' % ', '.join(ready['bridges']))
+
+
+def build_lab(w):
+    """Build the lab from scratch: own Ryu on the controller VM, then the b4 Mininet topology."""
+    ssh('mininet', MININET_CLEANUP, sudo=True)
+    start_controller(w)
     m = VMS['mininet']['dir']
     ssh('mininet', 'mkdir -p %s' % m)
     upload('mininet', [HERE / 'vm' / 'b4_topo.py', NSOT_PATH], m + '/')
@@ -388,6 +473,35 @@ def step_deploy(w, args):
     ready = json.loads(ssh('mininet', 'cat %s/ready.json' % m).stdout)
     w.save('mininet-ready.json', ready)
     w.record('deploy', 'Mininet topology from NSOT up', True, 'bridges %s' % ', '.join(ready['bridges']))
+
+
+def step_deploy(w, args):
+    """Reuse the running lab and reinstall the NSOT defaults; build it only if it is not running (user's choice,
+    2026-12-01: the lab stays up between runs)."""
+    up, ready = lab_running()
+    if up:
+        try:
+            reinstall_nsot(w, ready)
+            w.save('mininet-ready.json', ready)
+            return
+        except GateError as e:
+            print('reinstall on the running lab failed (%s); building the lab again' % e)
+    else:
+        print('%s; building it from the NSOT copy' % ready)
+    build_lab(w)
+
+
+def step_reset(w, args):
+    """After a run: put the lab back to the NSOT defaults (it stays up). Never changes the verdict."""
+    global NSOT_PATH
+    if NSOT_PATH is None:
+        NSOT_PATH = NSOT_COPY
+    up, ready = lab_running()
+    if not up:
+        print('nothing to reset: %s (the next run builds the lab)' % ready)
+        return
+    reinstall_nsot(w, ready, record=False)
+    print('NSOT defaults reinstalled; the virtual lab stays up for the next run')
 
 
 def step_nsot(w, args):
@@ -436,30 +550,58 @@ def run_pings(w, stage, tests):
     return ok
 
 
-def step_baseline(w, args):
-    nsot = load_nsot()
-    tests = [{'from': h, 'to': gateway_ip(nsot), 'expect': 'reachable', 'default': True} for h in nsot['hosts']]
-    if not run_pings(w, 'baseline', tests):
-        raise GateError('baseline connectivity failed before the candidate was installed')
-
-
-def step_apply(w, args):
-    candidate = w.load('candidate.json')
-    for f in candidate['flows']:
+def install(flows):
+    for f in flows:
         entry = dict(f)
         entry.setdefault('table_id', 0)
         entry.setdefault('actions', [])
         rest('POST', '/stats/flowentry/add', entry)
+
+
+def on_switch(f):
+    table = (rest('GET', '/stats/flow/%d' % f['dpid']) or {}).get(str(f['dpid']), [])
+    return any(e.get('cookie') == f.get('cookie', 0) and e.get('priority') == f.get('priority', 0) and
+               e.get('table_id') == f.get('table_id', 0) for e in table)
+
+
+def step_baseline(w, args):
+    nsot = load_nsot()
+    existing = w.load('candidate.json').get('existing', [])
+    # First prove the clean virtual lab works (every host reaches the gateway), THEN reproduce the rules already on
+    # the hardware: those may block a host on purpose (e.g. a gateway block the candidate is about to remove).
+    tests = [{'from': h, 'to': gateway_ip(nsot), 'expect': 'reachable', 'default': True} for h in nsot['hosts']]
+    if not run_pings(w, 'baseline', tests):
+        raise GateError('baseline connectivity failed before the candidate was installed')
+    if existing:
+        # Reproduce what this pipeline already put on the hardware, so the change is tested on top of it.
+        install(existing)
+        time.sleep(2)
+        found = sum(on_switch(f) for f in existing)
+        if not w.record('baseline', 'rules already on the hardware reproduced', found == len(existing),
+                        '%d/%d read back' % (found, len(existing))):
+            raise GateError('could not reproduce the current hardware rules in the virtual lab')
+
+
+def step_apply(w, args):
+    candidate = w.load('candidate.json')
+    install(candidate.get('flows', []))
+    for f in candidate.get('remove', []):
+        entry = dict(f)
+        entry.setdefault('table_id', 0)
+        entry.setdefault('cookie_mask', (1 << 64) - 1)
+        rest('POST', '/stats/flowentry/delete_strict', entry)
     time.sleep(2)
     ok = True
-    for i, f in enumerate(candidate['flows']):
-        table = (rest('GET', '/stats/flow/%d' % f['dpid']) or {}).get(str(f['dpid']), [])
-        found = any(e.get('cookie') == f['cookie'] and e.get('priority') == f['priority'] and
-                    e.get('table_id') == f.get('table_id', 0) for e in table)
+    for i, f in enumerate(candidate.get('flows', [])):
+        found = on_switch(f)
         ok &= w.record('apply', 'flow[%d] installed and read back on dpid %d' % (i, f['dpid']), found,
                        '' if found else 'switch did not accept the rule')
+    for i, f in enumerate(candidate.get('remove', [])):
+        gone = not on_switch(f)
+        ok &= w.record('apply', 'remove[%d] deleted and gone from dpid %d' % (i, f['dpid']), gone,
+                       '' if gone else 'the rule is still on the switch')
     if not ok:
-        raise GateError('candidate flows were not accepted by the virtual switches')
+        raise GateError('the candidate change was not applied by the virtual switches')
 
 
 def step_verify(w, args):
@@ -521,7 +663,8 @@ def step_destroy(w, args):
 
 
 STEPS = {'validate': step_validate, 'deploy': step_deploy, 'nsot': step_nsot, 'baseline': step_baseline,
-         'apply': step_apply, 'verify': step_verify, 'report': step_report, 'destroy': step_destroy}
+         'apply': step_apply, 'verify': step_verify, 'report': step_report, 'reset': step_reset,
+         'destroy': step_destroy}
 
 
 def main():

@@ -19,7 +19,7 @@ from ryu.controller.handler import CONFIG_DISPATCHER,MAIN_DISPATCHER,set_ev_cls
 from ryu.lib import hub
 from ryu.ofproto import ofproto_v1_3
 from webob import Response
-from sdn_gateway.core import Topology,mac_bytes,parse_frame
+from sdn_gateway.core import Topology,mac_bytes,parse_frame,table_for,HP_TABLE,HP_SOFTWARE_TABLE
 from sdn_dns.core import COOKIE_BASE,COOKIE_MASK,PAGE_IP,PAGE_MAC,PAGE_PORT,PAGE_INTERFACE,Decisions,source_url,udp_dns,blocked_dns,udp_reply
 
 
@@ -36,7 +36,9 @@ class DnsApp(app_manager.RyuApp):
             raise ValueError('Block-page port conflicts with shared inventory')
         sw['data_interfaces'].append(PAGE_INTERFACE);sw['openflow_ports'][PAGE_INTERFACE]=PAGE_PORT
         self.topology=Topology(nsot)
-        self.topology.forwarders={self.topology.dpids[n] for n in ['ovs1','ovs2','arista2']}
+        # Same forwarding switches as the gateway app: the primary path plus Arista1/HP1 for the standby link.
+        names=os.environ.get('SDN_GATEWAY_SWITCHES','ovs1,ovs2,arista2,arista1,hp1').split(',')
+        self.topology.forwarders={self.topology.dpids[n.strip()] for n in names}
         self.page=(self.topology.dpids['ovs1'],PAGE_PORT)
         self.test_hosts={ip for ip in os.environ.get('SDN_DNS_TEST_HOSTS','').split(',') if ip}
         self.decisions=Decisions(source_url(Path(os.environ.get('SDN_DNS_SOURCE','/etc/sdn/dns.source'))))
@@ -63,6 +65,16 @@ class DnsApp(app_manager.RyuApp):
         self.workers=[]
         super(DnsApp,self).close()
 
+    def _table(self,dp):return table_for(self.topology.drivers[dp.id])
+
+    def _delete(self,dp,cookie,mask=0xffffffffffffffff):
+        # HP: its two writable tables (table 0 is fixed); every other switch: all tables.
+        p,o=dp.ofproto_parser,dp.ofproto
+        tables=(HP_TABLE,HP_SOFTWARE_TABLE) if self.topology.drivers[dp.id]=='procurve' else (o.OFPTT_ALL,)
+        for table in tables:
+            dp.send_msg(p.OFPFlowMod(datapath=dp,command=o.OFPFC_DELETE,cookie=cookie,cookie_mask=mask,
+                table_id=table,out_port=o.OFPP_ANY,out_group=o.OFPG_ANY,match=p.OFPMatch()))
+
     def _send(self,dp,ingress,output,data,local_reply=False):
         if output not in self.topology.allowed.get(dp.id,set()) or not self.topology.up(dp.id,output):return
         p,o=dp.ofproto_parser,dp.ofproto
@@ -76,18 +88,20 @@ class DnsApp(app_manager.RyuApp):
         if dp.id not in self.topology.forwarders:return
         self.datapaths[dp.id]=dp;self.topology.connected.add(dp.id)
         p,o=dp.ofproto_parser,dp.ofproto
-        dp.send_msg(p.OFPFlowMod(datapath=dp,command=o.OFPFC_DELETE,cookie=COOKIE_BASE,
-            cookie_mask=COOKIE_MASK,table_id=o.OFPTT_ALL,out_port=o.OFPP_ANY,out_group=o.OFPG_ANY,match=p.OFPMatch()))
+        self._delete(dp,COOKIE_BASE,COOKIE_MASK)
+        # TCP 53 is punted too and never forwarded: with the gateway's default route to the Internet, DNS over TCP
+        # would otherwise reach outside resolvers without the verdict check. (This app answers UDP DNS only.)
         matches=[{'eth_type':2048,'ip_proto':17,'udp_dst':53},
                  {'eth_type':2048,'ip_proto':17,'udp_src':53},
                  {'eth_type':2048,'ip_proto':6,'ipv4_dst':PAGE_IP,'tcp_dst':80},
-                 {'eth_type':2048,'ip_proto':6,'ipv4_src':PAGE_IP,'tcp_src':80}]
+                 {'eth_type':2048,'ip_proto':6,'ipv4_src':PAGE_IP,'tcp_src':80},
+                 {'eth_type':2048,'ip_proto':6,'tcp_dst':53}]
         # GatewayApp already punts ARP on these same three switches. Both apps
         # parse Packet-In by protocol; do not replace its rule or require new
         # vendor-specific ARP match fields just for the page endpoint.
         for index,match in enumerate(matches,1):
             actions=[p.OFPActionOutput(o.OFPP_CONTROLLER,o.OFPCML_NO_BUFFER)]
-            dp.send_msg(p.OFPFlowMod(datapath=dp,table_id=0,cookie=COOKIE_BASE|index,priority=140,
+            dp.send_msg(p.OFPFlowMod(datapath=dp,table_id=self._table(dp),cookie=COOKIE_BASE|index,priority=140,
                 match=p.OFPMatch(**match),instructions=[p.OFPInstructionActions(o.OFPIT_APPLY_ACTIONS,actions)]))
         dp.send_msg(p.OFPPortDescStatsRequest(dp,0))
 
@@ -104,10 +118,7 @@ class DnsApp(app_manager.RyuApp):
         if changed:
             self.transactions.clear()
             for item in self.datapaths.values():
-                p,o=item.ofproto_parser,item.ofproto
-                for plan in self.page_plans.values():
-                    item.send_msg(p.OFPFlowMod(datapath=item,command=o.OFPFC_DELETE,cookie=plan['cookie'],
-                        cookie_mask=0xffffffffffffffff,table_id=o.OFPTT_ALL,out_port=o.OFPP_ANY,out_group=o.OFPG_ANY,match=p.OFPMatch()))
+                for plan in self.page_plans.values():self._delete(item,plan['cookie'])
             self.page_plans.clear()
 
     def _key(self,info):
@@ -175,10 +186,7 @@ class DnsApp(app_manager.RyuApp):
         previous=self.page_plans.get(host['ip'])
         if previous and previous['path']==path and time.monotonic()-previous['at']<30:return
         if previous and previous['path']!=path:
-            for dp in self.datapaths.values():
-                p,o=dp.ofproto_parser,dp.ofproto
-                dp.send_msg(p.OFPFlowMod(datapath=dp,command=o.OFPFC_DELETE,cookie=previous['cookie'],
-                    cookie_mask=0xffffffffffffffff,table_id=o.OFPTT_ALL,out_port=o.OFPP_ANY,out_group=o.OFPG_ANY,match=p.OFPMatch()))
+            for dp in self.datapaths.values():self._delete(dp,previous['cookie'])
         for d,i,o in path:
             dp=self.datapaths.get(d)
             if dp is None:return
@@ -186,7 +194,7 @@ class DnsApp(app_manager.RyuApp):
             for ingress,output,src,dst,l4 in [(i,o,host['ip'],PAGE_IP,{'tcp_dst':80}),
                                              (o,i,PAGE_IP,host['ip'],{'tcp_src':80})]:
                 match={'in_port':ingress,'eth_type':2048,'ip_proto':6,'ipv4_src':src,'ipv4_dst':dst,**l4}
-                dp.send_msg(p.OFPFlowMod(datapath=dp,table_id=0,cookie=cookie,priority=180,idle_timeout=60,
+                dp.send_msg(p.OFPFlowMod(datapath=dp,table_id=self._table(dp),cookie=cookie,priority=180,idle_timeout=60,
                     match=p.OFPMatch(**match),instructions=[p.OFPInstructionActions(proto.OFPIT_APPLY_ACTIONS,[p.OFPActionOutput(output)])]))
         self.page_plans[host['ip']]={'cookie':cookie,'path':path,'at':time.monotonic()}
 

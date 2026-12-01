@@ -93,8 +93,23 @@ class DnsRyuTests(unittest.TestCase):
         from sdn_dns.core import COOKIE_BASE,COOKIE_MASK
         dp=self.dps[31];dp.messages.clear();self.app.switch_features(types.SimpleNamespace(msg=types.SimpleNamespace(datapath=dp)))
         flows=[m for m in dp.messages if type(m).__name__=='OFPFlowMod']
-        self.assertEqual(len(flows),5);self.assertTrue(all(m.cookie&COOKIE_MASK==COOKIE_BASE for m in flows))
+        self.assertEqual(len(flows),6);self.assertTrue(all(m.cookie&COOKIE_MASK==COOKIE_BASE for m in flows))
         self.assertTrue(all(a.port==dp.ofproto.OFPP_CONTROLLER for m in flows[1:] for inst in m.instructions for a in inst.actions))
+        self.assertIn({'eth_type':2048,'ip_proto':6,'tcp_dst':53},[dict(m.match.items()) for m in flows[1:]])
+
+    def test_hp_punts_live_in_its_table_100(self):
+        dp=self.dps[28147649198985280];dp.messages.clear()
+        self.app.switch_features(types.SimpleNamespace(msg=types.SimpleNamespace(datapath=dp)))
+        flows=[m for m in dp.messages if type(m).__name__=='OFPFlowMod']
+        self.assertEqual(sorted(m.table_id for m in flows if m.command==dp.ofproto.OFPFC_DELETE),[100,200])
+        adds=[m for m in flows if m.command==dp.ofproto.OFPFC_ADD]
+        self.assertEqual(len(adds),5);self.assertTrue(all(m.table_id==100 for m in adds))
+
+    def test_dns_follows_the_standby_path_when_the_primary_link_is_down(self):
+        self.app.topology.port(31,3,1,1);self.gateway.topology.port(31,3,1,1)
+        self.gateway.handle(31,4,__import__('test_gateway').arp())
+        path=self.app.topology.route(31,4)
+        self.assertEqual([d for d,i,o in path],[31,122194256519,28147649198985280,32,122196462433])
 
     def test_reason_endpoint_uses_saved_blocked_verdict_not_recent_window(self):
         from dns_app import DnsAPI

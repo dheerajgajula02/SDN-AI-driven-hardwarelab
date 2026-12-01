@@ -20,3 +20,12 @@ The current milestone proves collection, bounded repeated calls, validated JSON,
 ## Native-selection comparison compatibility (2026-11-15)
 
 In the separate read-only comparison, Muse rejected all six forced native requests with HTTP 400 because its upstream supports only `tool_choice:"auto"`. The six errors are preserved; they are API-compatibility failures, not six incorrect action choices. A second paired profile used `auto` for both native models and all 18 selector responses validated. No execution was connected, and the production DeepSeek/Muse analyst configuration and Jev selection stage were not changed. See [comparison](SELECTOR_COMPARISON.md).
+
+## Hardware fault demo and gateway changes (2026-11-30)
+
+Logged in [B5_RELIABILITY_AND_COST.md](B5_RELIABILITY_AND_COST.md), section 2:
+- Runs 1–3: reasoning budget, 403/429/503 handling, the plan limit.
+- The two missed faults and the 7 false positives in run 2.
+- The replays: a JSON syntax error, the retired fallback model, and host2's port missed in the core.
+
+Every one of those failed runs is kept as evidence.

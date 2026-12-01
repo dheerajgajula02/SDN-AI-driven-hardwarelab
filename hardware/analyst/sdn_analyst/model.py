@@ -53,6 +53,25 @@ def settings(path):
     return values
 
 
+def model_order(config):
+    """Return the configured roles in order, skipping absent or duplicate models."""
+    routes = []
+    seen = set()
+    for role in ('primary-model', 'fallback-model', 'last-resort-model'):
+        model = config.get(role)
+        if model and model not in seen:
+            routes.append((role, model))
+            seen.add(model)
+    return routes
+
+
+class BadJSON(ValueError):
+    """The model's text was not valid JSON; keeps the text so one repair can show it back to the model."""
+    def __init__(self, error, content):
+        super().__init__('Model reply is not valid JSON: %s' % error)
+        self.content = content
+
+
 SCHEMA = {
     'type': 'object', 'additionalProperties': False,
     'required': ['network_health', 'summary', 'findings', 'coverage_notes'],
@@ -66,7 +85,7 @@ SCHEMA = {
                          'observation', 'explanation', 'recommended_actions'],
             'properties': {
                 'category': {'enum': ['link_failure', 'switch_disconnected', 'device_unreachable', 'flow_anomaly',
-                                     'counter_anomaly', 'resource', 'collection_failure', 'other']},
+                                     'counter_anomaly', 'resource', 'collection_failure', 'port_scan', 'traffic_flood', 'other']},
                 'severity': {'enum': ['info', 'warning', 'critical']},
                 'device': {'type': ['string', 'null']},
                 'port': {'type': ['integer', 'null'], 'minimum': 0},
@@ -93,6 +112,8 @@ source_ids and known devices/ports, or null when attribution is not established.
 Report abnormalities with exact observed values, uncertainty, explanation and
 recommended actions. Never invent unavailable measurements. Unknown/missing is
 not zero. A huge/unsupported counter alone does not prove a flood or an attacker.
+Use port_scan when one source reaches many distinct L4 destination ports (a fan-out across ports).
+Use traffic_flood when a port's observed packet/byte rate is far above its baseline; a single large absolute counter is not itself a flood.
 Prometheus is floating point; original raw integers are authoritative.
 Port config admin-down bit=1 and state LINK_DOWN bit=1 indicate down; state=4
 alone is LIVE, not link-down. State=0 has no down flags, but not the LIVE bit.
@@ -105,10 +126,19 @@ Connected DPIDs are exact integers: compare membership, never guess that an abse
 DPID is present. A missing datapath is different from one failing statistics read.
 Use switch_disconnected for an expected DPID absent from the live connected list;
 host management/node-exporter reachability may still be up at the same time.
-The NSOT describes the bootstrap baseline: when it states forwarding is held,
-empty Arista/OVS flow tables and HP default pipeline drops are expected. Host1
-may be planned/unplugged. Do not diagnose those alone as attacks. Evaluate
-other observed rules against the actual baseline and protected traffic.
+The NSOT default_flows lists what each application installs; per-host gateway
+rules and HP default pipeline drops are expected. The NSOT hosts section lists
+the connected test hosts. A listed host whose attachment port is admin-down or
+link-down has lost its only connection: report a critical link_failure for that
+port. Do not diagnose expected rules alone as attacks.
+capture/rule_owners is computed by code from the rule cookies: every rule in
+unknown_owner_rules was installed by no known application. Report each one as a
+warning flow_anomaly (unauthorized flow) with its match, actions and counters.
+Evaluate other observed rules against the baseline and protected traffic.
+capture/port_rates gives each OpenFlow port's rate over the last 2 minutes and
+the same rate averaged over the hour before (times_usual = the ratio). Use
+these rates, not lifetime counters, for traffic_flood: a path whose ports run
+far above usual (for example 10x or more) is a surge; name its ports and rates.
 DNS, DHCP and management must be protected. Do not suggest SNMP polling the
 management switch: read-only SSH is the intentional compatibility workaround.
 Live forwarding/traffic delivery has not been proven by topology calculation.
@@ -173,6 +203,7 @@ class Client:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.max_calls, self.timeout = max_calls, timeout
         self.stop = stop or threading.Event()
+        self.unavailable = set()  # models this key may not use (HTTP 403); the other roles are still tried
         self.deadline = deadline
         self.calls = 0
         self.lock = threading.Lock()
@@ -203,6 +234,9 @@ class Client:
                    'response_format': {'type': 'json_object'}}
         if model.startswith('deepseek'):
             payload['thinking'] = {'type': 'disabled'}
+            # The current gateway (2026-11-30) ignores 'thinking' and honours only reasoning_effort=none; without it the
+            # model's reasoning used the whole 8,192-token budget and returned no JSON.
+            payload['reasoning_effort'] = 'none'
         elif model.startswith('muse'):
             payload['reasoning_effort'] = 'low'
         raw = json.dumps(payload, ensure_ascii=False).encode()
@@ -236,7 +270,10 @@ class Client:
             content = choice['message'].get('content')
             if not isinstance(content, str):
                 raise ValueError('Model did not return text JSON')
-            answer = json.loads(content)
+            try:
+                answer = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise BadJSON(exc, content) from None
             entry['outcome'] = 'response_received'
             return answer, entry
         except Exception as exc:
@@ -247,39 +284,63 @@ class Client:
                 # Keep gateway diagnostic privately, without headers or secrets.
                 body = exc.read().decode(errors='replace').replace(self.config['api-key'], '[REDACTED]')
                 dump(self.root / 'responses' / ('%04d-error.json' % index), {'status': exc.code, 'body': body})
-                if exc.code in [401, 403]:
-                    self.stop.set()
+                if exc.code == 401:
+                    self.stop.set()  # the API key itself was refused: no further calls
+                elif exc.code in (403, 410) or (exc.code == 503 and ('auth_unavailable' in body or 'subscription' in body)):
+                    # One model refused for this key (e.g. 'oc-free' needs a subscription, reported as 403 or as 503
+                    # auth_unavailable; 410 = the gateway retired the model): skip only that model for the rest of the run.
+                    self.unavailable.add(model)
             raise
         finally:
             entry['seconds'] = round(time.monotonic() - begun, 3)
             self.append(entry)
 
+    def one_with_backoff(self, model, messages, label, role):
+        """HTTP 429 (the gateway's rate limit): wait 5, 15, then 30 s and ask the same model again. Each retry is a
+        real call and counts against the run's call budget."""
+        for wait in (5, 15, 30, None):
+            try:
+                return self.one(model, messages, label, role)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or wait is None or self.stopped():
+                    raise
+                if self.deadline is not None:
+                    wait = min(wait, max(0.0, self.deadline - time.monotonic()))
+                time.sleep(wait)
+
     def analyze(self, text, label, devices, source_ids, ports=None):
         messages = [{'role': 'system', 'content': SYSTEM + '\nJSON_SCHEMA:\n' + json.dumps(SCHEMA)},
                     {'role': 'user', 'content': text}]
         attempts = []
-        for role in ['primary-model', 'fallback-model']:
-            if role == 'fallback-model' and self.config[role] == self.config['primary-model']:
-                break
+        for role, model in model_order(self.config):
+            if model in self.unavailable:
+                attempts.append({'role': role, 'model': model, 'attempt': 0, 'error_type': 'ModelUnavailable',
+                                 'detail': 'Skipped: this model was refused earlier in the run (HTTP 403/410 or no subscription)'})
+                continue
             role_messages = list(messages)
             for attempt in range(2 if role == 'primary-model' else 1):
                 received = None
                 try:
-                    received, entry = self.one(self.config[role], role_messages, label, role)
+                    received, entry = self.one_with_backoff(model, role_messages, label, role)
                     validate(received, devices, source_ids, ports)
                     self.append({'at': utc(), 'call': entry['call'], 'label': label,
                                  'event': 'report_validation', 'valid': True})
-                    return {'report': received, 'model': self.config[role], 'role': role,
+                    return {'report': received, 'model': model, 'role': role,
                             'attempts': attempts, 'call': entry['call']}
                 except Exception as exc:
                     detail = str(exc).replace(self.config['api-key'], '[REDACTED]')[:3000]
-                    attempts.append({'role': role, 'model': self.config[role], 'attempt': attempt + 1,
+                    attempts.append({'role': role, 'model': model, 'attempt': attempt + 1,
                                      'error_type': type(exc).__name__, 'detail': detail})
                     self.append({'at': utc(), 'label': label, 'event': 'report_validation_or_request_failure',
                                  'role': role, 'error_type': type(exc).__name__, 'detail': detail})
                     if received is not None and attempt == 0 and role == 'primary-model' and not self.stopped():
                         role_messages += [{'role': 'assistant', 'content': json.dumps(received)},
                             {'role': 'user', 'content': 'Your JSON failed code validation. Return a corrected complete JSON object only. Do not change observations to evade checks. Fix every error: ' + detail}]
+                        continue
+                    if isinstance(exc, BadJSON) and attempt == 0 and role == 'primary-model' and not self.stopped():
+                        # Added 2026-11-30: a JSON syntax slip (e.g. a list closed with '}') gets the same single repair.
+                        role_messages += [{'role': 'assistant', 'content': exc.content},
+                            {'role': 'user', 'content': 'Your reply is not valid JSON (' + detail + '). Return the corrected complete JSON object only, with the same findings.'}]
                         continue
                     break
             if self.stopped():

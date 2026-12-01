@@ -93,9 +93,13 @@ class PathEngine:
             if not host.get('ip') or not host.get('mac'):
                 return {'kind': 'unresolved_host', 'node': text}
             a = host['attachment']
+            address = ipaddress.ip_interface(host['ip'])
+            lan = ipaddress.ip_interface(r['lan_ip']).network
+            # The NSOT records host IPs without a prefix (DHCP from the router): one inside the router's LAN is on
+            # that LAN, not a /32 network of its own.
+            network = lan if '/' not in str(host['ip']) and address.ip in lan else address.network
             return {'kind': 'host', 'node': a['switch'], 'interface': a['interface'],
-                    'name': text, 'ip': str(ipaddress.ip_interface(host['ip']).ip),
-                    'network': str(ipaddress.ip_interface(host['ip']).network)}
+                    'name': text, 'ip': str(address.ip), 'network': str(network)}
         try:
             ip = str(ipaddress.IPv4Address(text))
         except ipaddress.AddressValueError:

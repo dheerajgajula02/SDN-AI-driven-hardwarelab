@@ -101,7 +101,9 @@ def summary(number):
         failed_checks=[{'stage': r['stage'], 'check': r['name'], 'detail': r['detail']} for r in failed],
         checks=[{'stage': r['stage'], 'check': r['name'], 'ok': r['ok'], 'detail': r['detail']} for r in results],
         candidate={'name': (report.get('candidate') or {}).get('name'),
-                   'flows': len((report.get('candidate') or {}).get('flows') or [])},
+                   'flows': len((report.get('candidate') or {}).get('flows') or []),
+                   'removes': len((report.get('candidate') or {}).get('remove') or []),
+                   'intent': (report.get('candidate') or {}).get('intent')},
         identity=report.get('identity'), limits=report.get('limits'))
     return out
 

@@ -3,11 +3,14 @@
 // A candidate OpenFlow change (e.g. recommended by the AI analyst) must pass this
 // pipeline before it may be proposed for the physical switches:
 //   1. unit tests of the gate
-//   2. static validation against the physical NSOT (DPIDs, data ports, tables,
-//      AI cookie namespace, management/DHCP/DNS protection)
-//   3. spin up the NSOT topology on the SDN virtual-lab VMs (Mininet + Ryu with
-//      the production bootstrap/ofctl_rest/gateway apps), all b4-prefixed
-//   4. baseline ping tests, install the candidate rule, ping tests again
+//   2. load the candidate and the gate's NSOT copy (nsot.json); no static
+//      validation (user's choice, 2026-12-01)
+//   3. the NSOT topology on the SDN virtual-lab VMs (Mininet + Ryu with the
+//      production bootstrap/ofctl_rest/gateway apps), all b4-prefixed, stays up
+//      between runs: reuse it and reinstall the NSOT defaults (built only if it
+//      is not running or the NSOT copy changed)
+//   4. ping host1/host2 -> gateway, install the candidate via REST, ping again
+//   5. reinstall the NSOT defaults again, so the lab is back to default
 // The job never writes to physical devices; a PASS only allows the candidate to
 // go to B2 human approval. Independent of every Advanced Netman job.
 
@@ -54,10 +57,10 @@ pipeline {
                 sh 'cd gate && python3 -m pytest tests -q -p no:cacheprovider --junitxml=../run/unit-junit.xml'
             }
         }
-        stage('Validate candidate against NSOT') {
+        stage('Load candidate + NSOT copy') {
             steps { sh 'python3 gate/sdn_gate.py validate --work run --candidate run/candidate-input.json' }
         }
-        stage('Spin up virtual topology') {
+        stage('Virtual lab: reuse + reinstall NSOT') {
             steps { sh 'python3 gate/sdn_gate.py deploy --work run' }
         }
         stage('Install NSOT + controller apps') {
@@ -82,7 +85,7 @@ pipeline {
     post {
         always {
             sh 'python3 gate/sdn_gate.py report --work run || true'
-            sh 'python3 gate/sdn_gate.py destroy --work run || true'
+            sh 'python3 gate/sdn_gate.py reset --work run || true'
             junit testResults: 'run/*-junit.xml', allowEmptyResults: true
             archiveArtifacts artifacts: 'run/**', allowEmptyArchive: true
         }

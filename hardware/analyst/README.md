@@ -71,3 +71,31 @@ Tests cover lossless source packing/reassembly, exact integers and label presenc
 Gateway `usage.cost` is logged as provider-reported; zero does not establish zero list-price consumption. The full returned usage object retains the gateway's list cost and allowance fields when supplied. Missing prices remain unavailable; no invented dollar estimate is used.
 
 Initial trial failures are retained in their original run directory. See the project `AI_ANALYST_STATUS.md` for the final tested run, the actual JSON files, model/fallback outcomes and remaining limitations.
+
+## Changes on 2026-11-30 (hardware fault demo)
+
+Found by the blind hardware demo (`evidence/20261130T114134Z_b1_hardware_demo` in the team workspace). Run 2 found
+the redundant-link failure and the host port down, but missed a rogue drop rule and a traffic surge.
+
+- **Code tables in the shared core** (`evidence.py`). The model now gets two tables that code computes, and reads
+  them instead of working them out:
+  - `capture/rule_owners`: each installed rule's application, from its cookie and the NSOT `default_flows`
+    (gateway `0x444A4757…`, DNS `0x444A444E…`, DHCP `0x40`/`0x41`, B2 `0x4149…`, B3 autopilot `0x4150…`, switch
+    default `0`). `unknown_owner_rules` lists every other rule with its match, actions and counters. On the demo
+    input it lists exactly the planted rule.
+  - `capture/port_rates`: per OpenFlow port, packets/s and bytes/s over the last 2 minutes, the same rate averaged
+    over the hour before (ending 5 minutes ago), and `*_times_usual` (ratio, with a 1 packet/s floor). At the demo
+    moment, OVS1 port 4 ran 267 packets/s against a usual 2.6.
+  - The raw observations are unchanged. Inputs saved before this change still work (`available: false`).
+- **Prompt** (`model.py`): it no longer says host1 may be unplugged, and it points at the two tables. An
+  unknown-owner rule is a warning `flow_anomaly`; a port far above its usual rate (for example 10×) is a
+  `traffic_flood`. The `port_scan`/`traffic_flood` lines the B3 team added are unchanged.
+- **Model gateway** (`model.py`, earlier the same night):
+  - DeepSeek also gets `reasoning_effort: none`. The gateway's new `deepseek-flash` ignores `thinking: disabled`
+    and spent the whole 8,192-token budget on reasoning.
+  - HTTP 403, or a 503 that mentions a subscription, skips only that model for the rest of the run; 401 still
+    stops the run.
+  - HTTP 429 waits 5, 15, then 30 s and retries the same model.
+- **Tests:** `tests/test_owners_rates.py` (8 tests).
+- **Backups** (team workspace): `backups/controller/analyst-model.py.before-gateway-fix-20261130T114126Z` and
+  `backups/controller/analyst-before-owners-rates-20261130T120027Z/`.

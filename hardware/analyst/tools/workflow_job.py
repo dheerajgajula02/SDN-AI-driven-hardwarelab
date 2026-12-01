@@ -7,15 +7,15 @@ import sys
 import time
 
 APP=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(APP));sys.path.insert(0,str(APP.parent/'sdn-ui'))
+sys.path.insert(0,str(APP));sys.path.insert(0,str(APP.parent/'ui'))
 from sdn_ui.ai_store import ActionStore,canonical,fingerprint
 from sdn_analyst.paths import Layout
 from sdn_analyst.actions import validate_bundle
 from sdn_analyst.jev import JevClient,configuration
-from sdn_analyst.model import dump,settings
+from sdn_analyst.model import dump, model_order, settings
 from sdn_analyst.native_selection import NativeClient,native_tools
 from sdn_analyst.simulation import simulate
-from compare_action_selectors import prepare_cases
+from sdn_analyst.workflow_cases import prepare_cases
 
 CASES=['missing_datapath','admin_disabled_data_port','extra_dns_drop','contradicted_admin_down_claim',
        'stale_admin_down_evidence','expected_unplugged_host_port']
@@ -58,16 +58,26 @@ def select(store,job,root,project):
             expected=native_tools(options)
             assert [t['name'] for t in listed]==[t['function']['name'] for t in expected]
             assert [t['inputSchema'] for t in listed]==[t['function']['parameters'] for t in expected]
-            client=NativeClient(cfg,root/'selection-native',max_calls=2,deadline=deadline,tool_choice='auto')
-            result=None;attempts=[]
-            for role in ['primary-model','fallback-model']:
+            routes = model_order(cfg)
+            per_model_timeout = max(0.1, (deadline - time.monotonic()) / len(routes))
+            client = NativeClient(
+                cfg, root / 'selection-native', max_calls=len(routes),
+                timeout=per_model_timeout, deadline=deadline, tool_choice='auto',
+            )
+            result = None
+            attempts = []
+            for role, model in routes:
                 try:
-                    result=client.choose(state,options,'workflow/'+job,cfg[role]);result['role']=role;break
+                    result = client.choose(state, options, 'workflow/' + job, model)
+                    result['role'] = role
+                    break
                 except Exception as exc:
-                    attempts.append({'role':role,'model':cfg[role],'detail':client.redact(exc)})
-                    if client.stop.is_set():break
-            dump(root/'native-attempts.json',attempts)
-            if result is None:raise RuntimeError('No validated function choice from configured primary/fallback')
+                    attempts.append({'role': role, 'model': model, 'detail': client.redact(exc)})
+                    if client.stop.is_set():
+                        break
+            dump(root / 'native-attempts.json', attempts)
+            if result is None:
+                raise RuntimeError('No validated function choice from the configured models')
     chosen=next(c for c in options if c['candidate_id']==result['answer']['choice'])
     plan=validate_bundle(chosen,options)
     public_model={'name':result['model'],'choice':result['answer']['choice'],

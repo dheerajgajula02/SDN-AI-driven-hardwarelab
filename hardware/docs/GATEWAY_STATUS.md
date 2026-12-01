@@ -1,4 +1,36 @@
-# OVS1 gateway forwarding — November 16, 2026
+# Gateway, forwarding and failover
+
+**Current state, November 30, 2026 (gateway app 0.2.0, `/opt/sdn/controller/gateway`).** This section supersedes
+everything below. The older sections are kept as history: paths under `/home/sdn/dj`, the single OVS1 → OVS2 → Arista2
+path, "HP alternate route not implemented" and the 192.168.100.100 host are all out of date.
+
+- **All five switches forward.** Each learned host gets a path to the router: a BFS over the NSOT links that are up on
+  both ends. The standby link Arista1 Ethernet19 ↔ HP1 port 1 is used only when no path exists without it.
+- **Per hop:** ICMP to and from the gateway (priority 200, idle 120 s), plus a default route for all of the host's IPv4
+  (priority 45, no timeout; cookie flag `0x80000000`), which is how hosts reach the Internet. DHCP (50), gateway punts
+  (80), DNS (140), block page (180) and B2 rules (250/300) all win over it.
+- **Failover:** a port-status change, the 15 s port refresh, or a switch connecting or disconnecting recomputes every
+  path and replaces only the rules that changed. A host with no path loses its rules (fail closed) and gets them back
+  when a path returns.
+- **HP1:** table 100 matches only IP fields (MAC, ARP and in_port-only matches are rejected), so host rules there
+  match `in_port` + IPv4 addresses. ARP reaches the controller through a catch-all goto to table 200.
+- **Restart:** learned hosts are saved in `/var/lib/sdn/gateway/hosts.json` and their paths reinstalled as soon as
+  the switches report their ports, with no need for each host to ARP again.
+- **Hosts:** host1 192.168.100.103 (OVS1 port 4), host2 192.168.100.104 (OVS2 port 1).
+- **Test (2026-11-30):** both VMs pinged 8.8.8.8 and the gateway at 5/s for 70 s while the designated Arista1–HP1 link
+  was shut, then while the primary OVS1–OVS2 link was down, so traffic used Arista1–HP1. Result: 1,398 of 1,400
+  replies. Evidence: `evidence/20261130T112500Z_failover/README.md`.
+- **Also 2026-11-30:** the 12 old web rules for 192.168.100.100 (cookie `0x444A57420001`, a host that no longer exists)
+  were recorded and removed: `evidence/20261130T113500Z_web_rules_removed/`. The B4 gate's copy of the app was synced.
+- **Status:** `GET http://10.200.0.70:8080/dj/gateway/status` (`REST_API.md`).
+- **Not covered:** a failure that leaves no path (e.g. OVS2–Arista2, the only link to the router) cuts the Internet
+  until it returns. Physical cable pulls were not tested.
+
+---
+
+## History
+
+### OVS1 gateway forwarding — November 16, 2026
 
 OVS1 host-to-gateway ping is working. The user confirmed replies and left the ping running for capture. Twenty-three matching ICMP request/reply pairs were independently correlated across four physical capture points. Gateway ARP traversed the full OVS1 → OVS2 → Arista2 path and back, with unicast Ethernet destinations across the fabric.
 

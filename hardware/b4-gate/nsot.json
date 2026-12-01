@@ -1,0 +1,303 @@
+{
+  "schema_version": 1,
+  "description": "Physical lab bootstrap inventory; verified cabling, OpenFlow 1.3 only. No credentials.",
+  "access_scope": {
+    "first_ip": "10.200.0.60",
+    "last_ip": "10.200.0.70",
+    "credentials_file": "machine-access.txt"
+  },
+  "management": {
+    "subnet": "10.200.0.0/24",
+    "mode": "out-of-band",
+    "switch_ip": "10.200.0.69",
+    "configuration_policy": "Preserve management addresses, interfaces, VLANs, and routes."
+  },
+  "controller": {
+    "ip": "10.200.0.70",
+    "openflow_port": 6653,
+    "rest_port": 8080,
+    "openflow_version": "1.3",
+    "transport": "tcp",
+    "venv": "/home/sdn/ryu",
+    "deployment_directory": "/opt/sdn"
+  },
+  "switches": {
+    "arista1": {
+      "mgmt_ip": "10.200.0.64",
+      "driver": "eos",
+      "dpid": "0000001c73586287",
+      "management_interface": "Management1",
+      "data_interfaces": [
+        "Ethernet18",
+        "Ethernet19"
+      ],
+      "openflow_ports": {
+        "Ethernet18": 18,
+        "Ethernet19": 19
+      }
+    },
+    "arista2": {
+      "mgmt_ip": "10.200.0.61",
+      "driver": "eos",
+      "dpid": "0000001c737a0b61",
+      "management_interface": "Management1",
+      "data_interfaces": [
+        "Ethernet18",
+        "Ethernet19"
+      ],
+      "openflow_ports": {
+        "Ethernet18": 18,
+        "Ethernet19": 19
+      }
+    },
+    "hp1": {
+      "mgmt_ip": "10.200.0.65",
+      "driver": "procurve",
+      "dpid": "0064002347c49040",
+      "management_interface": "24",
+      "management_vlan": 200,
+      "data_interfaces": [
+        "1",
+        "2"
+      ],
+      "data_vlan": 100,
+      "instance": "lab9",
+      "controller_id": 1,
+      "openflow_ports": {
+        "1": 1,
+        "2": 2
+      }
+    },
+    "ovs1": {
+      "mgmt_ip": "10.200.0.63",
+      "driver": "ovs",
+      "dpid": "000000000000001f",
+      "management_interface": "eno1",
+      "bridge": "br-sdn",
+      "data_interfaces": [
+        "eno2",
+        "eno3",
+        "eno4"
+      ],
+      "openflow_ports": {
+        "eno2": 2,
+        "eno3": 3,
+        "eno4": 4
+      }
+    },
+    "ovs2": {
+      "mgmt_ip": "10.200.0.62",
+      "driver": "ovs",
+      "dpid": "0000000000000020",
+      "management_interface": "eno1",
+      "bridge": "br-sdn",
+      "data_interfaces": [
+        "eno2",
+        "eno3",
+        "eno4",
+        "enp5s0f0"
+      ],
+      "openflow_ports": {
+        "eno2": 2,
+        "eno3": 3,
+        "eno4": 4,
+        "enp5s0f0": 1
+      }
+    }
+  },
+  "links": [
+    {
+      "a": "arista1",
+      "a_interface": "Ethernet18",
+      "b": "ovs1",
+      "b_interface": "eno2"
+    },
+    {
+      "a": "arista1",
+      "a_interface": "Ethernet19",
+      "b": "hp1",
+      "b_interface": "1",
+      "standby": true
+    },
+    {
+      "a": "hp1",
+      "a_interface": "2",
+      "b": "ovs2",
+      "b_interface": "eno2"
+    },
+    {
+      "a": "ovs1",
+      "a_interface": "eno3",
+      "b": "ovs2",
+      "b_interface": "eno3"
+    },
+    {
+      "a": "ovs2",
+      "a_interface": "eno4",
+      "b": "arista2",
+      "b_interface": "Ethernet19"
+    }
+  ],
+  "router": {
+    "name": "internet_router",
+    "mgmt_ip": "10.200.0.60",
+    "data_interface": "GigabitEthernet0/0",
+    "data_mac": "00:21:55:e7:58:00",
+    "lan_ip": "192.168.100.1/24",
+    "management_interface": "FastEthernet2/1",
+    "wan_interface": "GigabitEthernet0/1",
+    "wan_ip": "198.11.21.113",
+    "attachment": {
+      "switch": "arista2",
+      "interface": "Ethernet18"
+    },
+    "configuration_policy": "Preserve existing router configuration during bootstrap.",
+    "dhcp": {
+      "dns_servers": [
+        "8.8.8.8"
+      ]
+    }
+  },
+  "hosts": {
+    "host1": {
+      "attachment": {
+        "switch": "ovs1",
+        "interface": "eno4"
+      },
+      "status": "connected: test VM debian-ovs1; DHCP lease and gateway ping verified 2026-11-29",
+      "ip": "192.168.100.103",
+      "mac": "bc:24:11:66:fc:9f"
+    },
+    "host2": {
+      "attachment": {
+        "switch": "ovs2",
+        "interface": "enp5s0f0"
+      },
+      "status": "connected: test VM debian-ovs2; gateway ping verified 2026-11-29",
+      "ip": "192.168.100.104",
+      "mac": "bc:24:11:25:ce:c1"
+    }
+  },
+  "protected_flows": {
+    "management": {
+      "subnet": "10.200.0.0/24",
+      "tcp_ports": [
+        22,
+        6653,
+        8080
+      ],
+      "interfaces_excluded_from_openflow": true
+    },
+    "dns": {
+      "protocols": [
+        "udp",
+        "tcp"
+      ],
+      "ports": [
+        53
+      ],
+      "policy": "Future apps/AI must preserve request and reply traffic."
+    },
+    "dhcp": {
+      "protocol": "udp",
+      "ports": [
+        67,
+        68
+      ],
+      "policy": "Future apps/AI must preserve request and reply traffic."
+    }
+  },
+  "bootstrap": {
+    "forwarding": "per-host paths installed by the gateway app (see default_flows); no flooding or MAC learning, so the redundant link cannot loop",
+    "description": "Scoped OpenFlow 1.3 sessions and REST prerequisites. Forwarding, DHCP and DNS come from the gateway, DHCP and DNS apps listed in default_flows.",
+    "verified": "All five expected DPIDs admitted by an OpenFlow 1.3-only Ryu application; REST portdesc confirms data-only interfaces.",
+    "default_flow_policy": "The bootstrap app installs no forwarding rules and admits only these five DPIDs. Forwarding comes from the gateway, DHCP and DNS apps (default_flows). Unmatched data traffic is dropped; HP keeps its table 0 -> 100 -> 200 pipeline. Failover: primary links first, the standby Arista1-HP1 link only when no primary path is live."
+  },
+  "default_flows": [
+    {
+      "app": "gateway",
+      "switches": [
+        "ovs1",
+        "ovs2",
+        "arista2",
+        "arista1",
+        "hp1"
+      ],
+      "table": "0 (HP: ARP in 200, ICMP in 100)",
+      "priority": 80,
+      "cookies": [
+        "0x444A475700000001",
+        "0x444A475700000002",
+        "0x444A475700000003"
+      ],
+      "match": "ARP; ICMP to the gateway; ICMP from the gateway",
+      "action": "send to controller"
+    },
+    {
+      "app": "gateway",
+      "switches": [
+        "hp1"
+      ],
+      "table": 100,
+      "priority": 1,
+      "cookies": [
+        "0x444A475700000004"
+      ],
+      "match": "any (catch-all)",
+      "action": "go to table 200 (HP table 100 cannot match ARP or MAC addresses)"
+    },
+    {
+      "app": "gateway",
+      "switches": "every switch on the host path, per learned host",
+      "table": "0 (HP: 100)",
+      "priority": 200,
+      "idle_timeout": 120,
+      "cookies": [
+        "0x444A4757 + per-host value"
+      ],
+      "match": "ICMP between the host and the gateway, per hop and direction",
+      "action": "output toward the next hop"
+    },
+    {
+      "app": "gateway",
+      "switches": "every switch on the host path, per learned host",
+      "table": "0 (HP: 100)",
+      "priority": 45,
+      "idle_timeout": 0,
+      "cookies": [
+        "0x444A4757 + 0x80000000 flag + per-host value"
+      ],
+      "match": "all of the host's IPv4 to/from the router (default route, Internet access)",
+      "action": "output toward the next hop"
+    },
+    {
+      "app": "dns",
+      "switches": [
+        "ovs1",
+        "ovs2",
+        "arista2",
+        "arista1",
+        "hp1"
+      ],
+      "table": "0 (HP: 100)",
+      "priority": 140,
+      "cookies": [
+        "0x444A444E00000001-5"
+      ],
+      "match": "UDP 53 both directions; TCP 53 (never forwarded); block page 192.168.100.2 TCP 80 both directions",
+      "action": "send to controller"
+    },
+    {
+      "app": "dhcp",
+      "switches": "all five",
+      "table": "0 (HP: 100)",
+      "priority": 50,
+      "cookies": [
+        "0x40",
+        "0x41"
+      ],
+      "match": "UDP 68 -> 67 and UDP 67 -> 68",
+      "action": "send to controller (relayed as unicast to the router)"
+    }
+  ]
+}

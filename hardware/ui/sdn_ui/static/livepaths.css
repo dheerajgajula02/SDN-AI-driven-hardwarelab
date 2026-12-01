@@ -1,0 +1,19 @@
+/* Live-path layer on the Live topology page (livepaths.js). Only new lp-* classes; nothing existing is restyled. */
+.lp-strip{margin:12px 20px 0;border:1px solid var(--line-2);border-radius:9px;background:var(--bg);padding:11px 14px}
+.lp-head{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:11px}
+.lp-title{display:flex;align-items:center;gap:7px;color:var(--text);font-weight:600;font-size:12px}
+.lp-meta{color:var(--faint);font-size:10px}
+.lp-pulse{width:7px;height:7px;border-radius:50%;background:var(--ok);animation:lp-pulse 1.2s ease-in-out infinite}
+.lp-pulse.stale{background:var(--bad);animation:none}
+.lp-rows{display:flex;flex-direction:column;gap:7px;margin-top:10px}
+.lp-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px}
+.lp-row strong{color:var(--text);font-weight:600;min-width:44px}
+.lp-path{font-family:var(--mono);font-size:11px;color:var(--text-2)}
+.lp-rate{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)}
+.lp-rate.on{color:var(--ok)}
+.lp-swatch{display:inline-block;width:18px;height:4px;border-radius:2px;flex:none}
+.lp-c0{background:#4fd1c5}.lp-c1{background:#f472b6}.lp-c2{background:#c4a5ff}.lp-c3{background:#f6c177}
+.lp-log{display:flex;flex-direction:column;gap:3px;margin-top:10px;padding-top:9px;border-top:1px solid var(--line);font:10px/1.5 var(--mono);color:var(--muted)}
+.lp-log-title{font:600 9px var(--sans);letter-spacing:1px;text-transform:uppercase;color:var(--faint);margin-bottom:2px}
+@keyframes lp-pulse{50%{opacity:.35}}
+@media(max-width:760px){.lp-strip{margin:10px 14px 0}.lp-rate{margin-left:0}}

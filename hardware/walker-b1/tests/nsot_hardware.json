@@ -1,0 +1,20 @@
+{
+  "switches": {
+    "arista1": {"dpid": "0000001c73586287", "openflow_ports": {"Ethernet18": 18, "Ethernet19": 19}},
+    "arista2": {"dpid": "0000001c737a0b61", "openflow_ports": {"Ethernet18": 18, "Ethernet19": 19}},
+    "hp1":     {"dpid": "0064002347c49040", "openflow_ports": {"1": 1, "2": 2}},
+    "ovs1":    {"dpid": "000000000000001f", "openflow_ports": {"eno2": 2, "eno3": 3, "eno4": 4}},
+    "ovs2":    {"dpid": "0000000000000020", "openflow_ports": {"eno2": 2, "eno3": 3, "eno4": 4}}
+  },
+  "links": [
+    {"a": "arista1", "a_interface": "Ethernet18", "b": "ovs1", "b_interface": "eno2"},
+    {"a": "arista1", "a_interface": "Ethernet19", "b": "hp1", "b_interface": "1", "standby": true},
+    {"a": "hp1", "a_interface": "2", "b": "ovs2", "b_interface": "eno2"},
+    {"a": "ovs1", "a_interface": "eno3", "b": "ovs2", "b_interface": "eno3"},
+    {"a": "ovs2", "a_interface": "eno4", "b": "arista2", "b_interface": "Ethernet19"}
+  ],
+  "router": {
+    "name": "internet_router", "data_mac": "00:21:55:e7:58:00", "lan_ip": "192.168.100.1/24",
+    "attachment": {"switch": "arista2", "interface": "Ethernet18"}
+  }
+}

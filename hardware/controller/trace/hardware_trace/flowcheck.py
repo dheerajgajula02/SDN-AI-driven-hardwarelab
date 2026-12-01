@@ -72,10 +72,20 @@ def packet_options(value):
     return result
 
 
+def nsot_host(nsot, text):
+    """An NSOT host named either by its name or by its IP (the trace accepts both, e.g. host1 or 192.168.100.103)."""
+    if text in nsot['hosts']:
+        return nsot['hosts'][text]
+    for host in nsot['hosts'].values():
+        if host.get('ip') and str(ipaddress.ip_interface(host['ip']).ip) == text:
+            return host
+    return None
+
+
 def build_packet(nsot, plan, options=None):
     """Declared IPv4/ICMP example; unrecorded fields remain unknown."""
     packet = {'eth_type': 0x0800, 'ip_proto': 1, 'metadata': 0}
-    source = nsot['hosts'].get(plan['source'])
+    source = nsot_host(nsot, plan['source'])
     if source and source.get('ip'):
         packet['ipv4_src'] = str(ipaddress.ip_interface(source['ip']).ip)
         if source.get('mac'):
@@ -83,7 +93,7 @@ def build_packet(nsot, plan, options=None):
     first = next((h for h in plan['hops'] if h['kind'] == 'switch'), None)
     if first and first.get('in_port') is not None:
         packet['in_port'] = first['in_port']
-    destination = nsot['hosts'].get(plan['destination'])
+    destination = nsot_host(nsot, plan['destination'])
     if destination and destination.get('ip'):
         packet['ipv4_dst'] = str(ipaddress.ip_interface(destination['ip']).ip)
         if destination.get('mac'):

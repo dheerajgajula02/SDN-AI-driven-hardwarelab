@@ -156,6 +156,14 @@ class Paths(unittest.TestCase):
         self.assertEqual(self.plan('host1', '1.1.1.1')['status'], 'boundary_reached')
         self.assertEqual(self.plan('host1', 'router')['hops'][0]['in_port'], 4)
 
+    def test_host_ip_recorded_without_prefix_is_on_the_router_lan(self):
+        # The real NSOT stores DHCP host IPs bare (192.168.100.103), not as /24 interfaces.
+        self.n['hosts']['host1'].update(ip='192.168.100.103', mac='02:00:00:00:00:10')
+        self.assertEqual(self.plan('host1', '1.1.1.1')['status'], 'boundary_reached')
+        self.assertEqual(self.plan('192.168.100.103', '192.168.100.1')['status'], 'path_found')
+        self.n['hosts']['host1'].update(ip='192.0.2.10', mac='02:00:00:00:00:10')  # bare and off the LAN: still refused
+        self.assertEqual(self.plan('host1', '1.1.1.1')['status'], 'gateway_not_defined')
+
     def test_unconfigured_source_subnet_not_assumed_to_use_gateway(self):
         self.n['hosts']['host1'].update(ip='192.0.2.10/24', mac='02:00:00:00:00:10')
         self.assertEqual(self.plan('host1', '1.1.1.1')['status'], 'gateway_not_defined')

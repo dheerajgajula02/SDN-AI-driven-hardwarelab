@@ -70,14 +70,54 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(r['out_port'], 3)
         self.assertEqual(r['protocol'], 'icmp')
         plans = e.flow_plan(r['host'], r['path'])
-        self.assertEqual(len(plans), 6)
+        self.assertEqual(len(plans), 12)
         self.assertEqual({p['dpid'] for p in plans}, {31, 32, 122196462433})
         for p in plans:
             self.assertEqual(p['cookie'] & COOKIE_MASK, COOKIE_BASE)
             self.assertIn(p['output'], e.topology.allowed[p['dpid']])
             self.assertNotEqual(p['match']['in_port'], p['output'])
-            self.assertEqual(p['match']['ip_proto'], 1)
-            self.assertEqual(p['priority'], 200)
+        pings = [p for p in plans if p['priority'] == 200]
+        self.assertEqual(len(pings), 6)
+        self.assertTrue(all(p['match']['ip_proto'] == 1 and p['idle_timeout'] == 120 for p in pings))
+
+    def test_default_route_gives_the_host_internet_access_below_every_other_rule(self):
+        from sdn_gateway.core import INTERNET_PRIORITY, is_default_route
+        e = engine();r = e.handle(31, 4, arp())
+        routes = [p for p in e.flow_plan(r['host'], r['path']) if p['priority'] == INTERNET_PRIORITY]
+        self.assertEqual(len(routes), 6)
+        self.assertLess(INTERNET_PRIORITY, 50)  # Walker's DHCP rules, the DNS punts and every AI rule stay above it
+        for p in routes:
+            self.assertTrue(is_default_route(p['cookie']))
+            self.assertNotIn('ip_proto', p['match'])
+            self.assertEqual(p['idle_timeout'], 0)
+        out = [p['match'] for p in routes if p['dpid'] == 31 and p['match']['in_port'] == 4][0]
+        self.assertEqual(out, {'in_port': 4, 'eth_type': 0x0800, 'ipv4_src': HOST, 'eth_src': MAC, 'eth_dst': GMAC})
+        back = [p['match'] for p in routes if p['dpid'] == 122196462433 and p['match']['in_port'] == 18][0]
+        self.assertEqual(back, {'in_port': 18, 'eth_type': 0x0800, 'ipv4_dst': HOST, 'eth_src': GMAC, 'eth_dst': MAC})
+        ping_cookie = [p for p in e.flow_plan(r['host'], r['path']) if p['priority'] == 200][0]['cookie']
+        self.assertFalse(is_default_route(ping_cookie))
+
+    def test_failover_path_through_hp_uses_only_fields_its_table_100_accepts(self):
+        from sdn_gateway.core import HP_NEXT_TABLE_COOKIE
+        e = engine();e.topology.port(31, 3, 1, 1)  # primary OVS1-OVS2 link down
+        r = e.handle(31, 4, arp())
+        self.assertEqual(r['out_port'], 2)
+        self.assertTrue(e.path_text(r['path'])['uses_standby_link'])
+        hp = [p for p in e.flow_plan(r['host'], r['path']) if p['dpid'] == 28147649198985280]
+        self.assertEqual(len(hp), 4)
+        for p in hp:
+            self.assertEqual(p['table_id'], 100)
+            self.assertFalse({'eth_src', 'eth_dst'} & set(p['match']))
+            self.assertEqual(p['match']['eth_type'], 0x0800)
+        boot = e.boot_rules(28147649198985280)
+        self.assertEqual({(b['table_id'], b['priority']) for b in boot}, {(100, 80), (100, 1), (200, 80)})
+        self.assertEqual([b['goto'] for b in boot if b.get('goto')], [200])
+        self.assertEqual([b['cookie'] for b in boot if b.get('goto')], [HP_NEXT_TABLE_COOKIE])
+        arp_rule = [b for b in boot if b['match'].get('eth_type') == 0x0806][0]
+        self.assertEqual(arp_rule['table_id'], 200)
+        self.assertTrue(all(b['table_id'] == 0 for b in e.boot_rules(31)))
+        e.topology.port(31, 3, 0, 4)  # primary back: the host returns to it
+        self.assertFalse(e.path_text(e.routes()[HOST][1])['uses_standby_link'])
 
     def test_multiple_hosts_are_distinct(self):
         e = engine();a = e.handle(31, 4, arp())
